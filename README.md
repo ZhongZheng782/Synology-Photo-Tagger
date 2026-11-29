@@ -313,7 +313,7 @@ UC-01 至 UC-06 是目標產品需求。下表列出 v0.4.26 的功能狀態及�
 | UC-05 旅行住宿辨識 | MVP：本機目錄選片、固定快照、GPS／時間群組代表照 MLX 取樣、跨日群組、人工核對日期、公開地圖查詢、Markdown／JSON 報告 | 訂房生命週期、既有 MLX 結果重用、群組樣本自動擴充、無 GPS 照片連結與歷史旅宿核實；詳見 [功能規格](#uc-05-旅行住宿辨識與歷史重建) |
 | UC-06 外部 AI 工作管理 API | v0.4.26 提供唯讀旅行工作建立／啟動／進度／報告及 scope 保護的公開地圖查詢 | 暫停續跑、一般 AI 分析與任何 Photos 寫入權限；詳見 [功能規格](#uc-06-外部-ai-工作管理-api) |
 
-本機 metadata catalog 與工作資料分存在同一個持久化 volume 的獨立 SQLite 檔案。AI 工作提供最多 1000 張候選、一般照片分析、自動寫入／dry run 與 Photos API 讀回核對。v0.4.23 將 `Photo Tagger AI v1` 作為 AI 標記設定版本，與 Docker 映像版本分開。一般 AI 寫入只有在內容寫入成功且 Photos API 讀回核對版本標記後，才記錄目前版本；Dry run 與單純批次更名不會加版本標記。新版新增獨立的「升級 AI 標記版本」工作，可選擇 Photo Tagger 可確認的 AI 成功紀錄、指定較舊版標記，或依地點／日期／既有標籤篩選尚無任何版本標記的照片。升級會重新分析並依一般工作規則寫入與核對；非空描述仍保留，不會被覆寫。候選數量受工作上限限制，超過上限可再建立工作處理後續候選。版本標記存在 Synology Photos；可確認的 AI 成功紀錄存在本機 SQLite，並按 NAS 帳號與空間隔離。舊版資料庫中無法判斷是 AI 寫入或單純更名的紀錄會標示為來源不明，不會用作 AI 升級或略過依據；這些歷史照片可改用篩選來源處理。v0.4.8 將一般工作略過條件限定為 Photo Tagger AI 描述或標籤成功寫入紀錄，單純標籤更名不會觸發略過。服務啟動時會把分析中項目標示為失敗、寫入中項目標示為需核對，避免不確定狀態自動重試；尚未實作透過 Photos API 自動調和中斷前後狀態。
+本機 metadata catalog 與工作資料分存在同一個持久化 volume 的獨立 SQLite 檔案。AI 工作候選上限最高 5000 張、一般照片分析、自動寫入／dry run 與 Photos API 讀回核對。v0.4.23 將 `Photo Tagger AI v1` 作為 AI 標記設定版本，與 Docker 映像版本分開。一般 AI 寫入只有在內容寫入成功且 Photos API 讀回核對版本標記後，才記錄目前版本；Dry run 與單純批次更名不會加版本標記。新版新增獨立的「升級 AI 標記版本」工作，可選擇 Photo Tagger 可確認的 AI 成功紀錄、指定較舊版標記，或依地點／日期／既有標籤篩選尚無任何版本標記的照片。升級會重新分析並依一般工作規則寫入與核對；非空描述仍保留，不會被覆寫。候選數量受工作上限限制，超過上限可再建立工作處理後續候選。版本標記存在 Synology Photos；可確認的 AI 成功紀錄存在本機 SQLite，並按 NAS 帳號與空間隔離。舊版資料庫中無法判斷是 AI 寫入或單純更名的紀錄會標示為來源不明，不會用作 AI 升級或略過依據；這些歷史照片可改用篩選來源處理。v0.4.8 將一般工作略過條件限定為 Photo Tagger AI 描述或標籤成功寫入紀錄，單純標籤更名不會觸發略過。服務啟動時會把分析中項目標示為失敗、寫入中項目標示為需核對，避免不確定狀態自動重試；尚未實作透過 Photos API 自動調和中斷前後狀態。
 
 正式上線前仍須完成中斷工作自動調和、格式／空間／API 版本相容矩陣，以及外部 OCR 資料傳輸告知。影片標註、跨全庫無限制掃描與直接寫入 Synology Photos 資料庫不在支援範圍內。
 
@@ -323,7 +323,7 @@ UC-01 至 UC-06 是目標產品需求。下表列出 v0.4.26 的功能狀態及�
 
 ### v0.4.25 已實作範圍
 
-- 在「建立工作」選「旅行住宿辨識」，選照片空間、國家、日期區間與最多 1,000 張上限。至少要指定國家或日期條件，避免全庫掃描。
+- 在「建立工作」選「旅行住宿辨識」，選照片空間、國家、日期區間與最多 5,000 張上限。至少要指定國家或日期條件，避免全庫掃描。
 - 只查詢所選 NAS 帳號／空間已完整同步的本機 metadata catalog；未完整同步時拒絕建工作並提示。最多檢視 10,000 筆符合 metadata 的照片；超出時顯示快照不完整及縮小範圍的提示。依住宿相關既有標籤／描述、缺少描述與 GPS 排序。
 - 工作固定照片 ID、縮圖與必要 metadata，使用既有 Synology Photos API 單張讀取原圖，送至私有 MLX `/photo-analyze`。住宿線索分類為飯店招牌／外觀、客房、浴室、飯店早餐、房卡、訂房文件、房內窗景、非住宿或無法辨識。
 - 結果只保存清理後的飯店名稱、城市、線索類型、簡短描述與理由；不保存模型原文或 OCR 原文。旅行住宿工作不會呼叫 Photos API 寫入，人工操作只標示照片線索「確認」或「排除」。
@@ -475,7 +475,7 @@ API：`POST /api/v1/hotel-tags/preview` 和 `POST /api/v1/hotel-tags/apply`，�
 | GET `/api/v1/jobs/{job_id}/report?format=json` 或 `format=markdown` | 下載已清理的旅行報告 |
 | POST `/api/v1/jobs/{job_id}/lodging-candidates/{candidate_key}/map-search` | 需 `travel:analyze` 與 `travel:map_lookup`；直接查指定候選並回傳候選、attribution 及隱私說明 |
 
-建立工作的 JSON 欄位為 `work_type`（固定 `travel_stay`）、`space`（固定 `personal`）、`country`、`date_from`、`date_to`、`max_candidates`。地圖查詢可傳 `hotel_name` 與 `city` 覆寫候選值；國家取自工作條件。API 不會自動查詢所有候選，也不會寫入 Synology Photos。
+建立工作的 JSON 欄位為 `work_type`（固定 `travel_stay`）、`space`（固定 `personal`）、`country`、`date_from`、`date_to`、`max_candidates`（最高 5000）。地圖查詢可傳 `hotel_name` 與 `city` 覆寫候選值；國家取自工作條件。API 不會自動查詢所有候選，也不會寫入 Synology Photos。
 
 呼叫範例（以 Llm-Cli-APIServer 的受保護環境變數提供 Token）：
 

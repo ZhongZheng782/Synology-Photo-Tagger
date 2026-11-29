@@ -135,7 +135,7 @@
           <label>結束日期<input id="tag-job-date-to" type="date"></label>
           <label>既有標籤（符合任一項）<select id="tag-job-tags" multiple disabled><option>請先載入標籤</option></select></label>
           <button class="secondary-button" id="load-job-tags" type="button">載入標籤</button>
-          <label>候選照片上限<select id="tag-job-limit"><option>50</option><option selected>100</option><option>200</option><option>300</option><option>500</option><option>800</option><option>1000</option></select></label>
+          <label>候選照片上限<select id="tag-job-limit"><option>50</option><option selected>100</option><option>200</option><option>300</option><option>500</option><option>800</option><option>1000</option><option>5000</option></select></label>
           <label>執行方式<select id="tag-job-mode"><option value="write" selected>分析後自動寫入</option><option value="dry_run">Dry run（只預覽，不寫入）</option></select></label>
           <label class="tag-job-checkbox"><input id="tag-job-skip-processed" type="checkbox" checked>略過已有 Photo Tagger AI 描述或標籤的照片</label>
           <small class="tag-job-skip-help">只略過成功寫入 AI 描述或 AI 標籤的照片；單純批次更名標籤不計入。略過的照片不會送交 AI 分析，也不會再寫入描述或標籤。</small>
@@ -157,7 +157,7 @@
               <label>既有標籤（符合任一項）<select id="upgrade-tags" multiple disabled><option>請先載入標籤</option></select></label>
               <button class="secondary-button" id="load-upgrade-tags" type="button">載入標籤</button>
             </div>
-            <label>候選照片上限<select id="upgrade-limit"><option>50</option><option>100</option><option>200</option><option>300</option><option>500</option><option>800</option><option selected>1000</option></select></label>
+            <label>候選照片上限<select id="upgrade-limit"><option>50</option><option>100</option><option>200</option><option>300</option><option>500</option><option>800</option><option selected>1000</option><option>5000</option></select></label>
             <label>執行方式<select id="upgrade-mode"><option value="write" selected>重新分析並自動寫入</option><option value="dry_run">Dry run（不寫入，也不加版本標記）</option></select></label>
             <button class="primary-button" id="create-upgrade-job" type="button">預覽升級候選並建立工作</button>
           </div>
@@ -185,7 +185,7 @@
             <label>國家（可留空）<input id="travel-country" value="日本" maxlength="80"></label>
             <label>開始日期<input id="travel-date-from" type="date"></label>
             <label>結束日期<input id="travel-date-to" type="date"></label>
-            <label>候選照片上限<select id="travel-limit"><option>50</option><option selected>100</option><option>200</option><option>300</option><option>500</option><option>800</option><option>1000</option></select></label>
+            <label>候選照片上限<select id="travel-limit"><option>50</option><option selected>100</option><option>200</option><option>300</option><option>500</option><option>800</option><option>1000</option><option>5000</option></select></label>
             <button class="primary-button" id="create-travel-job" type="button">從本機目錄建立住宿工作</button>
           </div>
           <div class="tag-job-notice" id="travel-job-notice" hidden role="status" aria-live="polite"></div>

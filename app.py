@@ -165,8 +165,8 @@ _photo_analysis_executor = ThreadPoolExecutor(
     max_workers=PHOTO_ANALYSIS_MAX_CONCURRENT_JOBS,
     thread_name_prefix="photo-analysis",
 )
-TAG_JOB_MAX_CANDIDATES = 1000
-TAG_JOB_MAX_SCAN_PAGES = 40
+TAG_JOB_MAX_CANDIDATES = 5000
+TAG_JOB_MAX_SCAN_PAGES = 100
 TAG_JOB_MAX_RUNNING = 4
 _tag_job_submit_lock = threading.Lock()
 TAIPEI_TZ = timezone(timedelta(hours=8), name="Asia/Taipei")
@@ -2831,7 +2831,7 @@ def create_travel_job():
         return jsonify({"ok": False, "error": "請至少指定國家或日期區間，避免掃描整個照片庫。"}), 400
     if parsed_from and parsed_to and parsed_from > parsed_to:
         return jsonify({"ok": False, "error": "開始日期不可晚於結束日期。"}), 400
-    if limit not in {50, 100, 200, 300, 500, 800, 1000}:
+    if limit not in {50, 100, 200, 300, 500, 800, 1000, 5000}:
         return jsonify({"ok": False, "error": "候選照片上限無效。"}), 400
     catalog_status = photo_catalog.sync_status(owner_key, space)
     if catalog_status.get("status") != "complete":
