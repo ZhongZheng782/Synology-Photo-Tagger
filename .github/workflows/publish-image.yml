@@ -2,6 +2,12 @@ name: Publish Docker image
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v*.*.*'
+
+env:
+  RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.4.32' }}
 
 permissions:
   contents: read
@@ -41,8 +47,9 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: APP_VERSION=${{ env.RELEASE_VERSION }}
           tags: |
-            wenchiehlee1020/synology-photo-tagger:v0.4.32
+            wenchiehlee1020/synology-photo-tagger:${{ env.RELEASE_VERSION }}
 
       - name: Remove non-version image tags
         env:
@@ -105,5 +112,5 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: wenchiehlee1020/synology-photo-tagger
-          short-description: Synology Photos AI tagging, local metadata search, version upgrades, and scoped read-only travel job API (v0.4.32).
+          short-description: Synology Photos AI tagging, local metadata search, version upgrades, and scoped read-only travel job API (${{ env.RELEASE_VERSION }}).
           readme-filepath: ./DOCKERHUB.md
