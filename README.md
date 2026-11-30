@@ -637,3 +637,7 @@ POST JSON 為 {"space":"personal"}，回傳 202 與 run_id；同步已執行則�
 POST JSON: {"source":"gmail","evidence_type":"booking_confirmation","hotel_name":"Example Hotel","country":"Japan","city":"Kyoto","check_in":"2026-11-12","check_out":"2026-11-16","booking_status":"booked","source_reference":"opaque-message-id","verification_status":"verified"}
 
 支援 booking_confirmation/booked、check_in_confirmation/checked_in、checkout_confirmation/checked_out、cancellation/cancelled；source 為 gmail 或 travel_repo，地址可選。證據日期須與工作範圍重疊。重送完全相同的正規化證據回 200，新增回 201；取消／改訂保留不同來源事件。所有證據仍為 needs_review，verified 是客戶端查證聲明，不能自動證明實際入住。UI、JSON／Markdown 報告均獨立列出外部證據，不覆蓋 AI 結果或照片標籤。自動衝突判斷與照片關聯留待後續。
+
+### v0.4.32 — 5000 張候選上限
+
+一般 AI 標記、AI 標記版本升級與旅行住宿工作均可選擇最多 5000 張候選。一般 NAS 清單掃描上限同步擴大至 100 頁；旅行住宿工作仍只查本機 metadata catalog，最多取回 10,000 筆符合項目，再依指定候選上限建立固定快照。
