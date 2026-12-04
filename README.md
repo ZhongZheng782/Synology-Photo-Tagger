@@ -527,6 +527,23 @@ curl --fail-with-body "$PHOTO_TAGGER_API_URL/api/v1/jobs/$JOB_ID/report?format=m
 3. 發佈前驗證既有 Metadata Token 無法建立工作、跨 owner 拒絕、scope 不足、重複請求、敏感資訊遮蔽及未啟用時的拒絕行為。
 4. 先於測試環境驗證，再部署；以 Llm-Cli-APIServer 實際建立唯讀工作並取得報告，才標示 UC-06 發佈完成。取得報告後由使用者另行授權更新旅行 repo。
 
+### Roadmap — 一般 AI 標記 External API（PHOTO-TAGGER-API-001）
+
+狀態：TODO；2026-12-04 使用者要求納入 Roadmap 與中央 Mission。尚未核准實作計畫、啟用寫入或正式 Coordination 派發。
+
+中央 Mission：[PHOTO-TAGGER-API-001](https://github.com/ZhongZheng782/repo-map/blob/main/missions/PHOTO-TAGGER-API-001.md)。
+
+目標：透過 Llm-Cli-APIServer 建立、啟動、暫停、續跑及追蹤 UC-01/02/04 一般 AI 標記工作，重用既有 Photo Tagger 工作引擎與 Mac mini MLX。首例為歷年日本旅行照片補標與水果日期查詢。
+
+- T1：API 契約及威脅模型；獨立、預設關閉的 ai:analyze / ai:write 權限與既有唯讀 Token 隔離。
+- T2：依日期、地點、標籤建立有上限的個人空間固定候選快照，排除已成功分析項目；日期範圍允許無 GPS 候選，但不宣稱均在日本。
+- T3：建立、啟動、暫停、續跑、狀態與報告；持久化、去重、速率及併發限制。
+- T4：先 dry run，再以明確授權確認同一快照；僅透過 Photos API 新增有效標籤、保留非空描述、逐張讀回核對；只撤回本工作可識別新增標籤。
+- T5：正負向權限、跨 owner、重放、失敗／中斷、敏感內容及 Llm-Cli-APIServer 整合測試。
+- T6：經核准部署 NAS Docker，小批量試點再分批擴大，核對照片寫入結果及水果拍攝日期搜尋涵蓋率。不占用 ChatGPT 排程。
+
+目前 UC-06 仍只支援 travel_stay 建立與啟動；此 Roadmap 不代表一般 AI API 已提供或任何照片已補標。外部 API 不回傳原圖、NAS session、帳密或敏感 OCR。
+
 ## Docker 版本與部署
 
 本機 metadata catalog 提供查詢介面。使用者可分別同步個人空間與共享空間；服務每頁列出最多 100 張照片，再以 Photos API 批次取得 EXIF、描述、GPS／地址、標籤與 Synology Photos 人物，保存至 `/data/app/photo-catalog.sqlite3`。同步可在容器重新啟動後續跑；只有完整同步才更新「最近完成」時間。每個 NAS 帳號與空間的資料以帳號雜湊隔離。catalog 只保存 metadata，不下載或保存原圖；查詢結果的縮圖仍由已登入的 Photos API 即時代理，並不存入 catalog。同步目前涵蓋照片項目，不含影片。由於 Photos API 使用 offset 分頁，若掃描時 NAS 照片庫同時新增項目，請在新增完成後再次同步；catalog 不會自動刪除 NAS 上已不存在的舊項目，避免把分頁位移誤判為刪除。
