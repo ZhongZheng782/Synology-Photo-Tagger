@@ -28,6 +28,7 @@ from flask import Flask, Response, copy_current_request_context, jsonify, render
 from werkzeug.middleware.proxy_fix import ProxyFix
 import photo_catalog
 import ai_snapshot
+import ai_lifecycle
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("APP_SECRET_KEY") or secrets.token_hex(32)
@@ -344,6 +345,7 @@ def initialize_tag_job_db() -> None:
             """
         )
         ai_snapshot.initialize(db)
+        ai_lifecycle.initialize(db)
         job_columns = {row["name"] for row in db.execute("PRAGMA table_info(tag_jobs)").fetchall()}
         if "skipped_processed_count" not in job_columns:
             db.execute("ALTER TABLE tag_jobs ADD COLUMN skipped_processed_count INTEGER NOT NULL DEFAULT 0")
@@ -4345,6 +4347,110 @@ def external_travel_evidence(job_id):
         return jsonify({"ok": True, "evidence_id": evidence_id, "replayed": not bool(cursor.rowcount)}), 201 if cursor.rowcount else 200
 
 
+# UC-06 general analysis: isolated from legacy UI write paths.
+def authenticate_ai_analysis():
+    token = os.environ.get('PHOTO_TAGGER_AI_ANALYZE_TOKEN','').strip() or read_secret_file(os.environ.get('PHOTO_TAGGER_AI_ANALYZE_TOKEN_FILE',''))
+    other = [PHOTO_TAGGER_JOB_API_TOKEN, os.environ.get('PHOTO_TAGGER_API_TOKEN','').strip(), os.environ.get('PHOTO_TAGGER_HOTEL_TAG_API_TOKEN','').strip(), os.environ.get('PHOTO_TAGGER_AI_WRITE_TOKEN','').strip(), read_secret_file(os.environ.get('PHOTO_TAGGER_AI_WRITE_TOKEN_FILE',''))]
+    if os.environ.get('PHOTO_TAGGER_AI_ANALYZE_ENABLED','').lower()!='true' or len(token)<32 or token in other:
+        return None,(jsonify(ok=False,error='AI analysis API disabled'),503)
+    if not request.is_secure: return None,(jsonify(ok=False,error='HTTPS required'),403)
+    supplied=request.headers.get('Authorization','')
+    if not hmac.compare_digest(supplied.encode(),('Bearer '+token).encode()): return None,(jsonify(ok=False,error='Invalid token'),401)
+    if 'ai:analyze' not in os.environ.get('PHOTO_TAGGER_AI_ANALYZE_SCOPES','').split(','): return None,(jsonify(ok=False,error='Missing scope'),403)
+    context=metadata_api_owner_context()
+    if not context: return None,(jsonify(ok=False,error='Trusted owner unavailable'),503)
+    owner=context[0]; window=int(time.time())//60
+    with tag_job_db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        row=db.execute('SELECT window,count FROM ai_rate WHERE owner_key=?',(owner,)).fetchone()
+        if row and row[0]==window and row[1]>=60: return None,(jsonify(ok=False,error='Rate limit'),429)
+        db.execute('INSERT OR REPLACE INTO ai_rate VALUES(?,?,?)',(owner,window,row[1]+1 if row and row[0]==window else 1))
+    return owner,None
+
+
+@app.post('/api/v1/ai/jobs')
+def create_external_ai_job():
+    owner,error=authenticate_ai_analysis()
+    if error: return error
+    if request.content_length is None or request.content_length>16384: return jsonify(ok=False,error='Invalid payload size'),400
+    try:
+        with tag_job_db() as db, photo_catalog.connect_catalog(readonly=True) as catalog:
+            snapshot,replayed=ai_snapshot.create(db,catalog,owner,request.headers.get('Idempotency-Key'),request.get_json(silent=True),PHOTO_TAGGER_AI_PROFILE_VERSION)
+            ai_lifecycle.attach(db,owner,snapshot)
+            result=ai_lifecycle.read(db,owner,snapshot['job_id'])
+        return jsonify(ok=True,job=result,replayed=replayed),200 if replayed else 202
+    except ValueError: return jsonify(ok=False,error='Invalid job criteria'),400
+    except RuntimeError: return jsonify(ok=False,error='Catalog incomplete or idempotency conflict'),409
+    except sqlite3.Error: return jsonify(ok=False,error='Storage unavailable'),503
+
+
+def run_external_ai_analysis(owner,job,nas_token):
+    try:
+        while True:
+            # Recheck enablement and trusted owner between items; no external OCR.
+            ctx=metadata_api_owner_context()
+            if (os.environ.get('PHOTO_TAGGER_AI_ANALYZE_ENABLED','').lower()!='true' or os.environ.get('PHOTO_TAGGER_AI_PRIVATE_MLX_VERIFIED','').lower()!='true' or 'ai:analyze' not in os.environ.get('PHOTO_TAGGER_AI_ANALYZE_SCOPES','').split(',') or not ctx or ctx[0]!=owner):
+                with tag_job_db() as db: db.execute("UPDATE ai_runs SET status='paused' WHERE id=? AND owner_key=?",(job,owner))
+                return
+            with tag_job_db() as db: photo_id=ai_lifecycle.claim(db,owner,job)
+            if photo_id is None: return
+            result=None
+            try:
+                with app.test_request_context(f'/api/photos/{photo_id}/analyze?space=personal&task=photo'):
+                    session['nas_session_token']=nas_token
+                    response=_perform_photo_analysis(photo_id, external_ai=True)
+                obj,code=response if isinstance(response,tuple) else (response,200)
+                data=obj.get_json(silent=True) if isinstance(obj,Response) else None
+                if code<400 and isinstance(data,dict) and data.get('ok') and isinstance(data.get('analysis'),dict):
+                    analysis=data['analysis']; tags=analysis.get('tags')
+                    # No free text exposed externally until T4/T5 privacy review.
+                    if analysis.get('description') or tags:
+                        result={'has_description':bool(analysis.get('description')),'proposed_tag_count':min(len(tags),8) if isinstance(tags,list) else 0}
+            except Exception:
+                pass
+            with tag_job_db() as db: ai_lifecycle.finish(db,job,photo_id,result)
+    except Exception:
+        with tag_job_db() as db:
+            db.execute("UPDATE ai_run_items SET status='pending' WHERE job_id=? AND status='running'",(job,))
+            db.execute("UPDATE ai_runs SET status='paused' WHERE id=? AND owner_key=?",(job,owner))
+
+
+@app.get('/api/v1/ai/jobs/<job>')
+@app.get('/api/v1/ai/jobs/<job>/report')
+def get_external_ai_job(job):
+    owner,error=authenticate_ai_analysis()
+    if error: return error
+    try:
+        offset=int(request.args.get('offset',0)); limit=int(request.args.get('limit',100)) if request.path.endswith('/report') else 0
+        if offset<0 or not 0<=limit<=100 or (request.path.endswith('/report') and limit==0): raise ValueError()
+    except ValueError: return jsonify(ok=False,error='Invalid pagination'),400
+    with tag_job_db() as db: result=ai_lifecycle.read(db,owner,job,offset,limit)
+    return (jsonify(ok=True,job=result),200) if result else (jsonify(ok=False,error='Job not found'),404)
+
+
+@app.post('/api/v1/ai/jobs/<job>/<action>')
+def control_external_ai_job(job,action):
+    owner,error=authenticate_ai_analysis()
+    if error: return error
+    if action not in {'start','pause','resume'}: return jsonify(ok=False,error='Not found'),404
+    with tag_job_db() as db:
+        if not ai_lifecycle.read(db,owner,job): return jsonify(ok=False,error='Job not found'),404
+    if action!='pause':
+        # Private MLX must explicitly be configured with OCR disabled; fail closed.
+        if not MLX_SERVER_API_KEY or os.environ.get('PHOTO_TAGGER_AI_PRIVATE_MLX_VERIFIED','').lower()!='true': return jsonify(ok=False,error='Private MLX not verified'),503
+        ctx=metadata_api_session_context()
+        if not ctx or ctx[0]!=owner: return jsonify(ok=False,error='Trusted session unavailable'),503
+    try:
+        with tag_job_db() as db: state,launch=ai_lifecycle.transition(db,owner,job,action)
+    except RuntimeError as exc: return jsonify(ok=False,error=str(exc)),429 if str(exc)=='busy' else 409
+    if launch:
+        try: _photo_analysis_executor.submit(run_external_ai_analysis,owner,job,ctx[1])
+        except Exception:
+            with tag_job_db() as db: db.execute("UPDATE ai_runs SET status='paused' WHERE id=? AND owner_key=?",(job,owner))
+            return jsonify(ok=False,error='Worker unavailable'),503
+    return jsonify(ok=True,status=state,job_id=job),202
+
+
 @app.post("/api/v1/jobs")
 def create_external_travel_job():
     auth, error = authenticate_job_api({"travel:analyze"})
@@ -5249,7 +5355,7 @@ def photo_analysis_job_status(task_id: str):
         })
 
 
-def _perform_photo_analysis(photo_id: int):
+def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
     """Stream one NAS original to the private MLX server and return suggestions only."""
     nas = current_nas_session()
     if not nas:
@@ -5409,7 +5515,7 @@ def _perform_photo_analysis(photo_id: int):
         mlx_response = requests.post(
             f"{MLX_SERVER_URL}/photo-analyze",
             headers={"X-API-Key": MLX_SERVER_API_KEY, "X-App-Name": "Synology-Photo-Tagger"},
-            data={"prompt": analysis_prompt, "model": MLX_MODEL, "ocr_engine": MLX_OCR_ENGINE},
+            data={"prompt": analysis_prompt, "model": MLX_MODEL, "ocr_engine": "none" if external_ai else MLX_OCR_ENGINE},
             files={"file": (f"photo-{photo_id}.{extension}", io.BytesIO(image_bytes), mime_type)},
             timeout=(8, MLX_TIMEOUT_SECONDS),
             allow_redirects=False,
