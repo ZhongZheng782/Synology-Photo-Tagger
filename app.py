@@ -4593,7 +4593,9 @@ def external_ai_undo_preview(job):
                 rows.append(dict(photo_id=r[0],added_tags=evidence['added_tags'],after_digest=evidence['after_digest']))
         if not rows: raise RuntimeError('No undo candidates')
         payload=dict(job_id=job,plan_id=ident,rows=rows); expires=int(time.time())+900
-        return jsonify(ok=True,undo=payload,digest=ai_snapshot.digest(payload),expires=expires),200
+        with tag_job_db() as db:
+            digest=ai_write.save_undo_preview(db,owner,job,ident,payload,expires)
+        return jsonify(ok=True,undo=payload,digest=digest,expires=expires),200
     except Exception: return jsonify(ok=False,error='Undo needs manual review'),409
 
 
@@ -4618,6 +4620,7 @@ def external_ai_undo(job):
             for r in db.execute("SELECT photo_id,result FROM ai_write_items WHERE plan_id=? AND status='verified' ORDER BY photo_id",(ident,)):
                 evidence=json.loads(r[1]); rows.append(dict(photo_id=r[0],added_tags=evidence['added_tags'],after_digest=evidence['after_digest']))
             if not rows or not hmac.compare_digest(ai_snapshot.digest(dict(job_id=job,plan_id=ident,rows=rows)),body['digest']): return jsonify(ok=False,error='Undo digest mismatch'),409
+            if not ai_write.consume_undo_preview(db,owner,job,ident,body['digest'],body['expires']): return jsonify(ok=False,error='Undo preview missing, expired or consumed'),409
             db.execute("UPDATE ai_write_plans SET status='undoing',updated_at=? WHERE id=?",(time.time(),ident))
         results=[]
         for row in rows:
@@ -5705,7 +5708,7 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
         mlx_response = requests.post(
             f"{MLX_SERVER_URL}/photo-analyze",
             headers={"X-API-Key": MLX_SERVER_API_KEY, "X-App-Name": "Synology-Photo-Tagger"},
-            data={"prompt": analysis_prompt, "model": MLX_MODEL, "ocr_engine": "none" if external_ai else MLX_OCR_ENGINE},
+            data={"prompt": analysis_prompt, "model": MLX_MODEL, "ocr_engine": "" if external_ai else MLX_OCR_ENGINE},
             files={"file": (f"photo-{photo_id}.{extension}", io.BytesIO(image_bytes), mime_type)},
             timeout=(8, MLX_TIMEOUT_SECONDS),
             allow_redirects=False,
@@ -5752,6 +5755,8 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
     except ValueError:
         return jsonify({"ok": False, "error": "MLX 分析服務回傳格式無效。"}), 502
 
+    if external_ai and (not isinstance(result, dict) or "ocr" not in result or result["ocr"] is not None):
+        return jsonify({"ok": False, "error": "Private MLX returned unexpected OCR state."}), 502
     output = result.get("output") if isinstance(result, dict) else None
     if not isinstance(output, str) or not output.strip():
         return jsonify({"ok": False, "error": "MLX 分析服務沒有回傳分析內容。"}), 502

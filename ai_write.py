@@ -8,6 +8,7 @@ import ai_snapshot
 def initialize(db):
     db.execute('CREATE TABLE IF NOT EXISTS ai_write_plans (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES ai_runs(id), owner_key TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL, expires REAL NOT NULL, status TEXT NOT NULL, updated_at REAL NOT NULL)')
     db.execute('CREATE TABLE IF NOT EXISTS ai_write_items (plan_id TEXT NOT NULL REFERENCES ai_write_plans(id), photo_id INTEGER NOT NULL, status TEXT NOT NULL, result TEXT, PRIMARY KEY(plan_id,photo_id))')
+    db.execute("CREATE TABLE IF NOT EXISTS ai_undo_previews (plan_id TEXT PRIMARY KEY REFERENCES ai_write_plans(id), owner_key TEXT NOT NULL, job_id TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0)")
     db.execute("UPDATE ai_write_items SET status='uncertain' WHERE status IN ('writing','undoing')")
     db.execute("UPDATE ai_write_plans SET status='needs_review' WHERE status IN ('writing','undoing')")
 
@@ -17,6 +18,7 @@ def preview(db, owner, job, rows, snapshot_digest):
     run=db.execute('SELECT status FROM ai_runs WHERE id=? AND owner_key=?',(job,owner)).fetchone()
     if not run: raise LookupError('job not found')
     if run[0]!='analyzed': raise RuntimeError('analysis not complete')
+    db.execute("UPDATE ai_write_plans SET status='expired' WHERE job_id=? AND status IN ('preview','approved') AND expires<?",(job,time.time()))
     if db.execute("SELECT 1 FROM ai_write_plans WHERE job_id=? AND status IN ('approved','writing','completed','needs_review','undoing','undone')",(job,)).fetchone(): raise RuntimeError('existing write operation')
     db.execute("UPDATE ai_write_plans SET status='superseded' WHERE job_id=? AND status='preview'",(job,))
     plan=dict(job_id=job,snapshot_digest=snapshot_digest,rows=rows)
@@ -45,3 +47,16 @@ def consume(db,owner,job,ident,digest):
 
 def outcome(db,ident,photo,status,result=None):
     db.execute('UPDATE ai_write_items SET status=?,result=? WHERE plan_id=? AND photo_id=?',(status,ai_snapshot.canonical(result) if result is not None else None,ident,photo))
+
+
+def save_undo_preview(db,owner,job,ident,payload,expires):
+    db.execute('BEGIN IMMEDIATE')
+    row=db.execute('SELECT status FROM ai_write_plans WHERE id=? AND job_id=? AND owner_key=?',(ident,job,owner)).fetchone()
+    if not row or row[0]!='completed': raise RuntimeError('invalid undo state')
+    digest=ai_snapshot.digest(payload)
+    db.execute('INSERT INTO ai_undo_previews VALUES(?,?,?,?,?,0) ON CONFLICT(plan_id) DO UPDATE SET digest=excluded.digest,expires=excluded.expires,consumed=0',(ident,owner,job,digest,expires))
+    return digest
+
+
+def consume_undo_preview(db,owner,job,ident,digest,expires):
+    return db.execute('UPDATE ai_undo_previews SET consumed=1 WHERE plan_id=? AND owner_key=? AND job_id=? AND digest=? AND expires=? AND expires>=? AND consumed=0',(ident,owner,job,digest,expires,time.time())).rowcount==1
