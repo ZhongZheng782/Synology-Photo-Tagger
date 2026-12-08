@@ -27,6 +27,7 @@ import requests
 from flask import Flask, Response, copy_current_request_context, jsonify, render_template, request, session
 from werkzeug.middleware.proxy_fix import ProxyFix
 import photo_catalog
+import ai_snapshot
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("APP_SECRET_KEY") or secrets.token_hex(32)
@@ -342,6 +343,7 @@ def initialize_tag_job_db() -> None:
                 ON tag_job_schedules(owner_key, enabled, next_run_at);
             """
         )
+        ai_snapshot.initialize(db)
         job_columns = {row["name"] for row in db.execute("PRAGMA table_info(tag_jobs)").fetchall()}
         if "skipped_processed_count" not in job_columns:
             db.execute("ALTER TABLE tag_jobs ADD COLUMN skipped_processed_count INTEGER NOT NULL DEFAULT 0")
