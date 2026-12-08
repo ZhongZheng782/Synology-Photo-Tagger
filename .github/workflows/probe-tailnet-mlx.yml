@@ -9,9 +9,9 @@ permissions:
 jobs:
   verify:
     runs-on: [self-hosted, linux, x64, ubuntu-latest]
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
-      - name: Check connectivity without logging node or response details
+      - name: Verify private MLX with synthetic image only
         shell: bash
         run: |
           set -euo pipefail
@@ -19,76 +19,58 @@ jobs:
           import os
           import json
           import subprocess
+          import struct
+          import zlib
+          import time
+          from pathlib import Path
+          from urllib.parse import urlsplit
           import requests
 
-          socket_path = "/var/run/tailscale/tailscaled.sock"
-          state_result = subprocess.run(
-              ["tailscale", f"--socket={socket_path}", "status", "--json"],
-              capture_output=True,
-              text=True,
-              timeout=10,
-          )
-          try:
-              backend_state = json.loads(state_result.stdout).get("BackendState", "unknown")
-          except (ValueError, AttributeError):
-              backend_state = "unavailable"
-          login_ok = backend_state == "Running"
-          authkey = os.environ.get("TAILSCALE_AUTHKEY", "")
-          if not login_ok and authkey:
-              login = subprocess.run(
-                  [
-                      "tailscale",
-                      f"--socket={socket_path}",
-                      "up",
-                      f"--authkey={authkey}",
-                      f"--hostname={os.environ.get('TAILSCALE_HOSTNAME', 'synology-photo-tagger')}",
-                      "--accept-dns=true",
-                  ],
-                  capture_output=True,
-                  text=True,
-                  timeout=30,
-              )
-              login_ok = login.returncode == 0
-              login_error = (login.stderr + " " + login.stdout).lower()
-              if login_ok:
-                  login_result = "success"
-              elif any(word in login_error for word in ("invalid key", "expired", "unauthorized", "auth key")):
-                  login_result = "key_rejected"
-              elif "already running" in login_error or "changing settings" in login_error:
-                  login_result = "settings_conflict"
-              elif "timed out" in login_error or "timeout" in login_error:
-                  login_result = "timeout"
-              else:
-                  login_result = "other_failure"
-          else:
-              login_result = "already_running" if login_ok else "no_key"
-          print(f"Tailscale login result={login_result}")
-          print(f"Tailscale login successful={login_ok}")
-          status = subprocess.run(
-              ["tailscale", f"--socket={socket_path}", "ip", "-4"],
-              capture_output=True,
-              text=True,
-              timeout=10,
-          )
-          tailscale_connected = status.returncode == 0 and bool(status.stdout.strip())
-          print(f"Tailscale connected={tailscale_connected}")
-          print(f"Tailscale auth key configured={bool(os.environ.get('TAILSCALE_AUTHKEY'))}")
-          print(f"MLX API key configured={bool(os.environ.get('MLX_SERVER_API_KEY'))}")
-
-          base_url = os.environ.get("MLX_SERVER_URL", "").rstrip("/")
-          proxy = os.environ.get("MLX_HTTP_PROXY", "")
-          mlx_reachable = False
-          if base_url and proxy:
-              try:
-                  response = requests.get(
-                      f"{base_url}/health",
-                      proxies={"http": proxy, "https": proxy},
-                      timeout=(8, 15),
-                  )
-                  mlx_reachable = response.ok
-              except requests.RequestException:
-                  pass
-          print(f"MLX reachable through Tailscale proxy={mlx_reachable}")
-          if not tailscale_connected or not mlx_reachable:
-              raise SystemExit(1)
+          state = subprocess.run(['tailscale', '--socket=/var/run/tailscale/tailscaled.sock', 'status', '--json'], capture_output=True, text=True, timeout=10, check=True)
+          assert json.loads(state.stdout).get('BackendState') == 'Running', 'Tailscale not running'
+          print('Tailscale running=True', flush=True)
+          base = os.environ.get('MLX_SERVER_URL', '').rstrip('/')
+          proxy = os.environ.get('MLX_HTTP_PROXY', '')
+          u = urlsplit(base)
+          assert u.scheme in ('http', 'https') and u.hostname and u.hostname.endswith('.ts.net') and not u.username and not u.password, 'Expected private tailnet URL'
+          v = urlsplit(proxy)
+          assert v.scheme == 'http' and v.hostname == '127.0.0.1' and v.port == 1055 and not v.username and not v.password, 'Expected local Tailscale proxy'
+          key = os.environ.get('MLX_SERVER_API_KEY', '').strip()
+          if not key:
+              path = os.environ.get('MLX_SERVER_API_KEY_FILE', '')
+              if path:
+                  key = Path(path).read_text().strip()
+          key = key or os.environ.get('MLX_SERVER_API_KEY_LEGACY', '').strip()
+          assert key, 'MLX API key unavailable'
+          print('MLX API key configured=True', flush=True)
+          s = requests.Session()
+          s.trust_env = False
+          s.proxies.update({'http': proxy, 'https': proxy})
+          def health():
+              r = s.get(base + '/health', timeout=(8, 15), allow_redirects=False)
+              assert r.status_code == 200, 'MLX health failed'
+              d = r.json()
+              assert d.get('status') == 'ok', 'MLX unhealthy'
+              return d
+          before = health()
+          print('MLX reachable through Tailscale proxy=True', flush=True)
+          assert before.get('ocr', {}).get('queued') == 0 and before.get('ocr', {}).get('active') is False and before.get('photo_ocr_tasks') == 0, 'OCR busy before test'
+          def chunk(kind, data):
+              return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
+          raw = b''.join(b'\0' + b''.join(b'\xff\x00\x00' if 32 <= x < 96 and 32 <= y < 96 else b'\xff\xff\xff' for x in range(128)) for y in range(128))
+          img = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 128, 128, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+          t = time.monotonic()
+          r = s.post(base + '/photo-analyze', headers={'X-API-Key': key, 'X-App-Name': 'Photo-Tagger-Synthetic-Preflight'}, data={'prompt': 'Describe the colored shape in this synthetic image. Short answer.', 'model': os.environ.get('MLX_MODEL', 'mlx-gemma4'), 'ocr_engine': ''}, files={'file': ('synthetic.png', img, 'image/png')}, timeout=(8, 180), allow_redirects=False)
+          print('Synthetic inference HTTP=' + str(r.status_code), flush=True)
+          assert r.status_code == 200, 'Synthetic inference failed'
+          d = r.json()
+          assert 'ocr' in d and d['ocr'] is None, 'Unexpected OCR response'
+          out = d.get('output', '')
+          assert isinstance(out, str) and 'red' in out.lower() and ('square' in out.lower() or 'rectangle' in out.lower()), 'Unexpected synthetic image classification'
+          print('Synthetic image classification=True', flush=True)
+          print('OCR null=True', flush=True)
+          after = health()
+          assert after.get('ocr', {}).get('queued') == 0 and after.get('ocr', {}).get('active') is False and after.get('photo_ocr_tasks') == 0, 'OCR busy after test'
+          print('OCR idle=True', flush=True)
+          print('Synthetic inference seconds=' + str(round(time.monotonic() - t, 2)), flush=True)
           PY
