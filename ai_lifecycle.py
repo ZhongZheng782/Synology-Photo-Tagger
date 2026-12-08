@@ -24,7 +24,7 @@ def read(db, owner, job, offset=0, limit=0):
     p=json.loads(row[1]); p.pop('items'); p['status']=row[0]
     p['counts']={r[0]:r[1] for r in db.execute('SELECT status,count(*) FROM ai_run_items WHERE job_id=? GROUP BY status',(job,))}
     if limit:
-        p['items']=[dict(photo_id=r[0],status=r[1],attempts=r[2],result=json.loads(r[3]) if r[3] else None) for r in db.execute('SELECT photo_id,status,attempts,result FROM ai_run_items WHERE job_id=? ORDER BY photo_id LIMIT ? OFFSET ?',(job,limit,offset))]
+        p['items']=[dict(photo_id=r[0],status=r[1],attempts=r[2],result={k:v for k,v in json.loads(r[3]).items() if k!='_proposal'} if r[3] else None) for r in db.execute('SELECT photo_id,status,attempts,result FROM ai_run_items WHERE job_id=? ORDER BY photo_id LIMIT ? OFFSET ?',(job,limit,offset))]
         p['next_offset']=offset+len(p['items']) if offset+len(p['items'])<p['candidate_count'] else None
     return p
 

@@ -29,6 +29,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 import photo_catalog
 import ai_snapshot
 import ai_lifecycle
+import ai_write
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("APP_SECRET_KEY") or secrets.token_hex(32)
@@ -346,6 +347,7 @@ def initialize_tag_job_db() -> None:
         )
         ai_snapshot.initialize(db)
         ai_lifecycle.initialize(db)
+        ai_write.initialize(db)
         job_columns = {row["name"] for row in db.execute("PRAGMA table_info(tag_jobs)").fetchall()}
         if "skipped_processed_count" not in job_columns:
             db.execute("ALTER TABLE tag_jobs ADD COLUMN skipped_processed_count INTEGER NOT NULL DEFAULT 0")
@@ -4350,7 +4352,7 @@ def external_travel_evidence(job_id):
 # UC-06 general analysis: isolated from legacy UI write paths.
 def authenticate_ai_analysis():
     token = os.environ.get('PHOTO_TAGGER_AI_ANALYZE_TOKEN','').strip() or read_secret_file(os.environ.get('PHOTO_TAGGER_AI_ANALYZE_TOKEN_FILE',''))
-    other = [PHOTO_TAGGER_JOB_API_TOKEN, os.environ.get('PHOTO_TAGGER_API_TOKEN','').strip(), os.environ.get('PHOTO_TAGGER_HOTEL_TAG_API_TOKEN','').strip(), os.environ.get('PHOTO_TAGGER_AI_WRITE_TOKEN','').strip(), read_secret_file(os.environ.get('PHOTO_TAGGER_AI_WRITE_TOKEN_FILE',''))]
+    other = [PHOTO_TAGGER_JOB_API_TOKEN, os.environ.get('PHOTO_TAGGER_API_TOKEN','').strip(), os.environ.get('PHOTO_TAGGER_HOTEL_TAG_API_TOKEN','').strip(), os.environ.get('PHOTO_TAGGER_AI_WRITE_TOKEN','').strip(), read_secret_file(os.environ.get('PHOTO_TAGGER_AI_WRITE_TOKEN_FILE','')), os.environ.get('PHOTO_TAGGER_AI_APPROVE_TOKEN','').strip(), read_secret_file(os.environ.get('PHOTO_TAGGER_AI_APPROVE_TOKEN_FILE',''))]
     if os.environ.get('PHOTO_TAGGER_AI_ANALYZE_ENABLED','').lower()!='true' or len(token)<32 or token in other:
         return None,(jsonify(ok=False,error='AI analysis API disabled'),503)
     if not request.is_secure: return None,(jsonify(ok=False,error='HTTPS required'),403)
@@ -4406,6 +4408,8 @@ def run_external_ai_analysis(owner,job,nas_token):
                     # No free text exposed externally until T4/T5 privacy review.
                     if analysis.get('description') or tags:
                         result={'has_description':bool(analysis.get('description')),'proposed_tag_count':min(len(tags),8) if isinstance(tags,list) else 0}
+                        proposal={'description':str(analysis.get('description') or '')[:1000], 'tags': [t.strip() for t in tags[:8] if isinstance(t,str) and t.strip() and len(t.strip())<=64 and not any(ord(c)<32 for c in t) and photo_tagger_version_number(t) is None] if isinstance(tags,list) else []}
+                        result['_proposal']=proposal
             except Exception:
                 pass
             with tag_job_db() as db: ai_lifecycle.finish(db,job,photo_id,result)
@@ -4449,6 +4453,192 @@ def control_external_ai_job(job,action):
             with tag_job_db() as db: db.execute("UPDATE ai_runs SET status='paused' WHERE id=? AND owner_key=?",(job,owner))
             return jsonify(ok=False,error='Worker unavailable'),503
     return jsonify(ok=True,status=state,job_id=job),202
+
+
+def ai_write_credentials(role):
+    prefix='PHOTO_TAGGER_AI_'+role.upper()
+    return os.environ.get(prefix+'_TOKEN','').strip() or read_secret_file(os.environ.get(prefix+'_TOKEN_FILE',''))
+
+
+def authenticate_ai_write(role='write'):
+    prefix='PHOTO_TAGGER_AI_'+role.upper()
+    token=ai_write_credentials(role)
+    others=[ai_write_credentials(r) for r in ('analyze','write','approve') if r!=role]+[PHOTO_TAGGER_JOB_API_TOKEN,os.environ.get('PHOTO_TAGGER_API_TOKEN','').strip(),os.environ.get('PHOTO_TAGGER_HOTEL_TAG_API_TOKEN','').strip()]
+    if os.environ.get('PHOTO_TAGGER_AI_WRITE_ENABLED','').lower()!='true' or os.environ.get(prefix+'_ENABLED','').lower()!='true' or len(token)<32 or token in others:
+        return None,(jsonify(ok=False,error='Write or approval API disabled'),503)
+    if not request.is_secure: return None,(jsonify(ok=False,error='HTTPS required'),403)
+    if not hmac.compare_digest(request.headers.get('Authorization','').encode(),('Bearer '+token).encode()): return None,(jsonify(ok=False,error='Invalid token'),401)
+    if 'ai:'+role not in os.environ.get(prefix+'_SCOPES','').split(','): return None,(jsonify(ok=False,error='Missing scope'),403)
+    ctx=metadata_api_owner_context()
+    if not ctx: return None,(jsonify(ok=False,error='Trusted owner unavailable'),503)
+    return ctx[0],None
+
+
+def ai_live_photo(nas,photo_id):
+    api='SYNO.Foto.Browse.Item'; url,version=api_endpoint(nas,api)
+    data=post_synology(nas.client,url,dict(api=api,version=version,method='get',id=json.dumps([photo_id]),additional=json.dumps(['description','tag','gps','address','thumbnail']),_sid=nas.sid)).get('data')
+    items=data.get('list') if isinstance(data,dict) else None
+    if not isinstance(items,list) or len(items)!=1 or items[0].get('id')!=photo_id: raise RuntimeError('Photo unavailable')
+    item=items[0]; extra=item.get('additional') or {}; tags=extra.get('tag')
+    if not isinstance(tags,list) or not isinstance(extra.get('description'),str): raise RuntimeError('Incomplete live metadata')
+    if any(not isinstance(t,dict) or type(t.get('id')) is not int or not isinstance(t.get('name'),str) for t in tags): raise RuntimeError('Incomplete tag evidence')
+    return dict(photo_id=photo_id,filename=item.get('filename'),time=item.get('time'),filesize=item.get('filesize'),description=extra['description'],tags=sorted([(t['id'],t['name']) for t in tags]),gps=extra.get('gps'),address=extra.get('address'),thumbnail=extra.get('thumbnail'))
+
+
+@app.post('/api/v1/ai/jobs/<job>/write-preview')
+def external_ai_write_preview(job):
+    owner,error=authenticate_ai_write()
+    if error: return error
+    ctx=metadata_api_session_context()
+    if not ctx or ctx[0]!=owner: return jsonify(ok=False,error='Trusted session unavailable'),503
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict) or set(body)!={'photo_ids'} or not isinstance(body['photo_ids'],list) or not 1<=len(body['photo_ids'])<=20 or any(type(i) is not int or i<1 for i in body['photo_ids']) or len(set(body['photo_ids']))!=len(body['photo_ids']): return jsonify(ok=False,error='Select 1–20 photo IDs'),400
+    try:
+        with tag_job_db() as db:
+            r=db.execute('SELECT s.payload FROM ai_candidate_snapshots s JOIN ai_runs r ON s.id=r.id WHERE s.id=? AND s.owner_key=? AND r.owner_key=? AND r.status=?',(job,owner,owner,'analyzed')).fetchone()
+            if not r: return jsonify(ok=False,error='Analyzed job not found'),404
+            snapshot=json.loads(r[0]); candidates={p['photo_id']:p for p in snapshot['items']}; rows=[]
+            for i in sorted(body['photo_ids']):
+                if i not in candidates: raise RuntimeError('Photo outside snapshot')
+                result=db.execute("SELECT result FROM ai_run_items WHERE job_id=? AND photo_id=? AND status='analyzed'",(job,i)).fetchone()
+                proposal=json.loads(result[0]).get('_proposal') if result and result[0] else None
+                if not proposal: raise RuntimeError('No retained proposal; analyze again')
+                live=ai_live_photo(ctx[2],i); original=candidates[i]
+                if live['filename']!=original.get('filename') or live['time']!=original.get('taken_time') or live['filesize']!=original.get('filesize'): raise RuntimeError('Photo identity changed')
+                existing={t[1].casefold() for t in live['tags']}; clean=[]
+                for tag in proposal['tags']:
+                    if tag.casefold() not in existing and tag.casefold() not in {t.casefold() for t in clean}: clean.append(tag)
+                # Tag-only pilot: never overwrite or create descriptions until T5 verifies atomicity.
+                if clean: rows.append(dict(photo_id=i,before_digest=ai_snapshot.digest(live),tags=clean))
+        if not rows: return jsonify(ok=False,error='No new tags'),409
+        with tag_job_db() as db: plan=ai_write.preview(db,owner,job,rows,snapshot['snapshot_digest'])
+        return jsonify(ok=True,plan=plan),200
+    except (RuntimeError,LookupError,ValueError,SynologyApiError,requests.exceptions.RequestException): return jsonify(ok=False,error='Preview unavailable or stale'),409
+
+
+@app.post('/api/v1/ai/jobs/<job>/approve')
+def external_ai_approve(job):
+    owner,error=authenticate_ai_write('approve')
+    if error: return error
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict) or set(body)!={'plan_id','digest','confirmed'} or body['confirmed'] is not True or not all(isinstance(body[k],str) for k in ('plan_id','digest')): return jsonify(ok=False,error='Explicit approval required'),400
+    try:
+        with tag_job_db() as db: ai_write.approve(db,owner,job,body['plan_id'],body['digest'])
+    except LookupError: return jsonify(ok=False,error='Plan not found'),404
+    except RuntimeError: return jsonify(ok=False,error='Approval conflict'),409
+    return jsonify(ok=True,status='approved'),200
+
+
+_ai_external_write_lock=threading.Lock()
+
+@app.post('/api/v1/ai/jobs/<job>/write')
+def external_ai_apply(job):
+    owner,error=authenticate_ai_write()
+    if error: return error
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict) or set(body)!={'plan_id','digest'} or not all(isinstance(body[k],str) for k in body): return jsonify(ok=False,error='Approved plan required'),400
+    ctx=metadata_api_session_context()
+    if not ctx or ctx[0]!=owner: return jsonify(ok=False,error='Trusted session unavailable'),503
+    ident=body['plan_id']
+    if not _ai_external_write_lock.acquire(blocking=False): return jsonify(ok=False,error='Writer busy'),429
+    try:
+        try:
+            with tag_job_db() as db: plan=ai_write.consume(db,owner,job,ident,body['digest'])
+        except LookupError: return jsonify(ok=False,error='Plan not found'),404
+        except RuntimeError: return jsonify(ok=False,error='Approval missing or consumed'),409
+        results=[]
+        for row in plan['rows']:
+            i=row['photo_id']; status='changed'; verified={}
+            try:
+                current_owner=metadata_api_owner_context()
+                if os.environ.get('PHOTO_TAGGER_AI_WRITE_ENABLED','').lower()!='true' or 'ai:write' not in os.environ.get('PHOTO_TAGGER_AI_WRITE_SCOPES','').split(',') or not current_owner or current_owner[0]!=owner: raise RuntimeError('Write revoked')
+                before=ai_live_photo(ctx[2],i)
+                if ai_snapshot.digest(before)==row['before_digest']:
+                    with tag_job_db() as db: ai_write.outcome(db,ident,i,'writing')
+                    status='uncertain'
+                    with app.test_request_context(f'/api/photos/{i}/write-analysis?space=personal',method='POST',json={'confirmed':True,'description':'','tags':row['tags'],'preserve_existing_description':True}):
+                        session['nas_session_token']=ctx[1]; response=write_photo_analysis(i)
+                    obj,code=response if isinstance(response,tuple) else (response,200)
+                    written=obj.get_json(silent=True) or {}
+                    after=ai_live_photo(ctx[2],i); old={tuple(t) for t in before['tags']}; new={tuple(t) for t in after['tags']}; added=new-old
+                    if code<400 and written.get('ok') is True and written.get('tags_verified') is True and old<=new and after['description']==before['description'] and {t[1].casefold() for t in added}=={t.casefold() for t in row['tags']} and set(written.get('tags_added_ids',[]))=={t[0] for t in added}:
+                        status='verified'; verified={'added_tags':sorted(added),'after_digest':ai_snapshot.digest(after)}
+            except Exception: pass
+            with tag_job_db() as db: ai_write.outcome(db,ident,i,status,verified)
+            results.append(dict(photo_id=i,status=status))
+        final='completed' if all(r['status']=='verified' for r in results) else 'needs_review'
+        with tag_job_db() as db: db.execute('UPDATE ai_write_plans SET status=?,updated_at=? WHERE id=?',(final,time.time(),ident))
+        return jsonify(ok=final=='completed',status=final,results=results),200 if final=='completed' else 409
+    finally: _ai_external_write_lock.release()
+
+
+@app.post('/api/v1/ai/jobs/<job>/undo-preview')
+def external_ai_undo_preview(job):
+    owner,error=authenticate_ai_write()
+    if error: return error
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict) or set(body)!={'plan_id'} or not isinstance(body['plan_id'],str): return jsonify(ok=False,error='Plan required'),400
+    ctx=metadata_api_session_context()
+    if not ctx or ctx[0]!=owner: return jsonify(ok=False,error='Trusted session unavailable'),503
+    ident=body['plan_id']
+    try:
+        with tag_job_db() as db:
+            plan=db.execute("SELECT status FROM ai_write_plans WHERE id=? AND job_id=? AND owner_key=?",(ident,job,owner)).fetchone()
+            if not plan: return jsonify(ok=False,error='Plan not found'),404
+            if plan[0]!='completed': return jsonify(ok=False,error='Only fully verified writes may be undone'),409
+            rows=[]
+            for r in db.execute("SELECT photo_id,result FROM ai_write_items WHERE plan_id=? AND status='verified' ORDER BY photo_id",(ident,)):
+                evidence=json.loads(r[1]); live=ai_live_photo(ctx[2],r[0])
+                if ai_snapshot.digest(live)!=evidence['after_digest']: raise RuntimeError('Metadata changed')
+                rows.append(dict(photo_id=r[0],added_tags=evidence['added_tags'],after_digest=evidence['after_digest']))
+        if not rows: raise RuntimeError('No undo candidates')
+        payload=dict(job_id=job,plan_id=ident,rows=rows); expires=int(time.time())+900
+        return jsonify(ok=True,undo=payload,digest=ai_snapshot.digest(payload),expires=expires),200
+    except Exception: return jsonify(ok=False,error='Undo needs manual review'),409
+
+
+@app.post('/api/v1/ai/jobs/<job>/undo')
+def external_ai_undo(job):
+    # Only the separately held approver credential may authorize and execute removal.
+    owner,error=authenticate_ai_write('approve')
+    if error: return error
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict) or set(body)!={'plan_id','digest','expires','confirmed'} or body['confirmed'] is not True or type(body['expires']) is not int or not time.time()<=body['expires']<=time.time()+900 or not all(isinstance(body[k],str) for k in ('plan_id','digest')): return jsonify(ok=False,error='Explicit undo approval required'),400
+    ctx=metadata_api_session_context()
+    if not ctx or ctx[0]!=owner: return jsonify(ok=False,error='Trusted session unavailable'),503
+    ident=body['plan_id']
+    if not _ai_external_write_lock.acquire(blocking=False): return jsonify(ok=False,error='Writer busy'),429
+    try:
+        with tag_job_db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            plan=db.execute('SELECT status FROM ai_write_plans WHERE id=? AND job_id=? AND owner_key=?',(ident,job,owner)).fetchone()
+            if not plan: return jsonify(ok=False,error='Plan not found'),404
+            if plan[0]!='completed': return jsonify(ok=False,error='Undo already consumed or unavailable'),409
+            rows=[]
+            for r in db.execute("SELECT photo_id,result FROM ai_write_items WHERE plan_id=? AND status='verified' ORDER BY photo_id",(ident,)):
+                evidence=json.loads(r[1]); rows.append(dict(photo_id=r[0],added_tags=evidence['added_tags'],after_digest=evidence['after_digest']))
+            if not rows or not hmac.compare_digest(ai_snapshot.digest(dict(job_id=job,plan_id=ident,rows=rows)),body['digest']): return jsonify(ok=False,error='Undo digest mismatch'),409
+            db.execute("UPDATE ai_write_plans SET status='undoing',updated_at=? WHERE id=?",(time.time(),ident))
+        results=[]
+        for row in rows:
+            i=row['photo_id']; status='changed'
+            try:
+                current=metadata_api_owner_context()
+                if not current or current[0]!=owner or os.environ.get('PHOTO_TAGGER_AI_WRITE_ENABLED','').lower()!='true' or os.environ.get('PHOTO_TAGGER_AI_APPROVE_ENABLED','').lower()!='true' or 'ai:approve' not in os.environ.get('PHOTO_TAGGER_AI_APPROVE_SCOPES','').split(','): raise RuntimeError('Approval revoked')
+                before=ai_live_photo(ctx[2],i)
+                if ai_snapshot.digest(before)==row['after_digest']:
+                    with tag_job_db() as db: ai_write.outcome(db,ident,i,'undoing',row)
+                    status='uncertain'; nas=ctx[2]; api='SYNO.Foto.Browse.Item'; url,_=api_endpoint(nas,api)
+                    post_synology(nas.client,url,dict(api=api,version=1,method='remove_tag',id=json.dumps([i]),tag=json.dumps([t[0] for t in row['added_tags']]),_sid=nas.sid))
+                    after=ai_live_photo(nas,i)
+                    if {tuple(t) for t in after['tags']}=={tuple(t) for t in before['tags']}-{tuple(t) for t in row['added_tags']} and after['description']==before['description']: status='undone'
+            except Exception: pass
+            with tag_job_db() as db: ai_write.outcome(db,ident,i,status,row)
+            results.append(dict(photo_id=i,status=status))
+        final='undone' if all(r['status']=='undone' for r in results) else 'needs_review'
+        with tag_job_db() as db: db.execute('UPDATE ai_write_plans SET status=?,updated_at=? WHERE id=?',(final,time.time(),ident))
+        return jsonify(ok=final=='undone',status=final,results=results),200 if final=='undone' else 409
+    finally: _ai_external_write_lock.release()
 
 
 @app.post("/api/v1/jobs")

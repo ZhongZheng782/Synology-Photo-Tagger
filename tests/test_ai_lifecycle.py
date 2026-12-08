@@ -25,7 +25,7 @@ class LifecycleTests(unittest.TestCase):
         with patch.dict(os.environ,{'PHOTO_TAGGER_AI_ANALYZE_ENABLED':'false'}): self.assertEqual(self.call().status_code,503)
         with patch.dict(os.environ,{'PHOTO_TAGGER_AI_ANALYZE_SCOPES':'travel:analyze'}): self.assertEqual(self.call().status_code,403)
         with patch.object(a,'metadata_api_owner_context',return_value=('other','u')): self.assertEqual(self.call().status_code,404)
-        self.assertEqual(self.call('/write','POST').status_code,404)
+        self.assertEqual(self.call('/write','POST').status_code,503)
     def test_pause_resume_recovery(self):
         with a.tag_job_db() as db: self.assertEqual(l.transition(db,self.owner,self.job,'start'),('analyzing',True))
         with a.tag_job_db() as db: self.assertEqual(l.claim(db,self.owner,self.job),1)
