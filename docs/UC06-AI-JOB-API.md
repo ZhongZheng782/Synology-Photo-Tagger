@@ -36,3 +36,12 @@ Controlled-write pilot is tag-only: 1–20 explicit photo IDs per preview, live 
 
 ## T5 partial hardening evidence (2026-12-08)
 Mac-mini remote commit 361a6782: server.py photo_analyze accepts an empty OCR engine and only queues OCR if the value is nonempty; config permits baidu/glm, not none. Client now sends an empty value and rejects responses lacking explicit null OCR state. Source-level compatibility only; deployed service and private transport still require live verification. Undo preview now persists exact digest, owner, job, expiry and single-use state server-side; expired unused write approvals no longer permanently lock the job. 29/29 local tests passed, including expiry tampering and renewed preview. No production enablement or writes.
+
+
+## Read-only location results (T6.1)
+
+`GET /api/v1/ai/jobs/{job_id}/results?offset=0&limit=50` is disabled by default. Configure a separate >=32-character `PHOTO_TAGGER_AI_RESULTS_TOKEN` (or `_TOKEN_FILE`), `PHOTO_TAGGER_AI_RESULTS_ENABLED=true`, and `PHOTO_TAGGER_AI_RESULTS_SCOPES=ai:read-results`. Never reuse analysis, metadata, travel, write or approval credentials. HTTPS and current trusted owner are required. Limit 1–100, offset 0–5000. Responses use Cache-Control: no-store.
+
+The response exposes photo ID, state, capture time, geographic metadata from the fixed candidate snapshot, GPS presence (not coordinates), and AI tag matches that exactly equal geographic fields in the same item. It does not expose arbitrary model prose, original tags, filename, street/route, raw image, credentials or OCR. Exact matches are corroboration of existing metadata, not independent visual confirmation. Geographic metadata itself may be private; issue credentials only to the authorized owner agent. The snapshot may be stale, GPS presence is not accuracy, and a date/location-filtered candidate set does not prove annual coverage. Existing analysis results can be reused without rerunning MLX or enabling photo writes. Unknown job or other owner returns 404; no mutation endpoints are granted.
+
+Future work: independently reviewed novel landmark extraction, explicit per-job result authorization, result-specific rate limiting, live metadata freshness checks and annual coverage.

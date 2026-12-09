@@ -63,3 +63,26 @@ def claim(db,owner,job):
 def finish(db,job,photo,result):
     # Raw OCR, model output, credentials, descriptions and personal names never leave via report.
     db.execute("UPDATE ai_run_items SET status=?,result=? WHERE job_id=? AND photo_id=? AND status='running'",('analyzed' if result else 'failed',ai_snapshot.canonical(result) if result else None,job,photo))
+
+
+def location_results(db, owner, job, offset=0, limit=50):
+    """Return bounded snapshot location evidence, never arbitrary AI prose/tags.
+
+    Model output can contain personal names or OCR-like text. Only exact matches
+    against geographic metadata already present in this same snapshot item are
+    returned as AI corroboration, not independent evidence of a visit.
+    """
+    row=db.execute('SELECT r.status,s.payload FROM ai_runs r JOIN ai_candidate_snapshots s ON r.id=s.id WHERE r.id=? AND r.owner_key=? AND s.owner_key=?',(job,owner,owner)).fetchone()
+    if not row: return None
+    p=json.loads(row[1]); snapshots={item['photo_id']:item for item in p['items']}
+    fields=('country','state','county','city','district','town','village','landmark')
+    items=[]
+    for photo,status,raw in db.execute('SELECT photo_id,status,result FROM ai_run_items WHERE job_id=? ORDER BY photo_id LIMIT ? OFFSET ?',(job,limit,offset)):
+        snap=snapshots.get(photo,{})
+        locations={k:snap[k] for k in fields if isinstance(snap.get(k),str) and snap[k].strip() and len(snap[k])<=120}
+        proposal=json.loads(raw).get('_proposal',{}) if raw and status=='analyzed' else {}
+        tags=proposal.get('tags',[]) if isinstance(proposal,dict) else []
+        corroborated=sorted({t for t in tags if isinstance(t,str) and t in locations.values()}) if isinstance(tags,list) else []
+        # Exact GPS and street/filename are deliberately withheld from this view.
+        items.append(dict(photo_id=photo,status=status,taken_time=snap.get('taken_time'),location=locations,gps_present=snap.get('latitude') is not None and snap.get('longitude') is not None,ai_location_matches=corroborated))
+    return dict(job_id=job,status=row[0],snapshot_digest=p.get('snapshot_digest'),catalog_last_success_at=p.get('catalog_last_success_at'),candidate_count=len(snapshots),items=items,next_offset=offset+len(items) if offset+len(items)<len(snapshots) else None,source='fixed_catalog_snapshot',ai_match_method='exact_existing_location_tag_only')

@@ -4352,7 +4352,7 @@ def external_travel_evidence(job_id):
 # UC-06 general analysis: isolated from legacy UI write paths.
 def authenticate_ai_analysis():
     token = os.environ.get('PHOTO_TAGGER_AI_ANALYZE_TOKEN','').strip() or read_secret_file(os.environ.get('PHOTO_TAGGER_AI_ANALYZE_TOKEN_FILE',''))
-    other = [PHOTO_TAGGER_JOB_API_TOKEN, os.environ.get('PHOTO_TAGGER_API_TOKEN','').strip(), os.environ.get('PHOTO_TAGGER_HOTEL_TAG_API_TOKEN','').strip(), os.environ.get('PHOTO_TAGGER_AI_WRITE_TOKEN','').strip(), read_secret_file(os.environ.get('PHOTO_TAGGER_AI_WRITE_TOKEN_FILE','')), os.environ.get('PHOTO_TAGGER_AI_APPROVE_TOKEN','').strip(), read_secret_file(os.environ.get('PHOTO_TAGGER_AI_APPROVE_TOKEN_FILE',''))]
+    other = [ai_write_credentials('results'), PHOTO_TAGGER_JOB_API_TOKEN, os.environ.get('PHOTO_TAGGER_API_TOKEN','').strip(), os.environ.get('PHOTO_TAGGER_HOTEL_TAG_API_TOKEN','').strip(), os.environ.get('PHOTO_TAGGER_AI_WRITE_TOKEN','').strip(), read_secret_file(os.environ.get('PHOTO_TAGGER_AI_WRITE_TOKEN_FILE','')), os.environ.get('PHOTO_TAGGER_AI_APPROVE_TOKEN','').strip(), read_secret_file(os.environ.get('PHOTO_TAGGER_AI_APPROVE_TOKEN_FILE',''))]
     if os.environ.get('PHOTO_TAGGER_AI_ANALYZE_ENABLED','').lower()!='true' or len(token)<32 or token in other:
         return None,(jsonify(ok=False,error='AI analysis API disabled'),503)
     if not request.is_secure: return None,(jsonify(ok=False,error='HTTPS required'),403)
@@ -4419,6 +4419,30 @@ def run_external_ai_analysis(owner,job,nas_token):
             db.execute("UPDATE ai_runs SET status='paused' WHERE id=? AND owner_key=?",(job,owner))
 
 
+@app.get('/api/v1/ai/jobs/<job>/results')
+def external_ai_results(job):
+    # Independent result-reader credential; never return unrestricted model prose.
+    token=ai_write_credentials('results')
+    others=[ai_write_credentials(r) for r in ('analyze','write','approve')]+[PHOTO_TAGGER_JOB_API_TOKEN,os.environ.get('PHOTO_TAGGER_API_TOKEN','').strip(),os.environ.get('PHOTO_TAGGER_HOTEL_TAG_API_TOKEN','').strip()]
+    if os.environ.get('PHOTO_TAGGER_AI_RESULTS_ENABLED','').lower()!='true' or len(token)<32 or token in others:
+        return jsonify(ok=False,error='Results API disabled'),503
+    if not request.is_secure: return jsonify(ok=False,error='HTTPS required'),403
+    if not hmac.compare_digest(request.headers.get('Authorization','').encode(),('Bearer '+token).encode()): return jsonify(ok=False,error='Invalid token'),401
+    if 'ai:read-results' not in os.environ.get('PHOTO_TAGGER_AI_RESULTS_SCOPES','').split(','): return jsonify(ok=False,error='Missing scope'),403
+    ctx=metadata_api_owner_context()
+    if not ctx: return jsonify(ok=False,error='Trusted owner unavailable'),503
+    try:
+        offset=int(request.args.get('offset',0)); limit=int(request.args.get('limit',50))
+        if not 0<=offset<=5000 or not 1<=limit<=100: raise ValueError()
+    except ValueError: return jsonify(ok=False,error='Invalid pagination'),400
+    with tag_job_db() as db:
+        result=ai_lifecycle.location_results(db,ctx[0],job,offset,limit)
+    if result is None: return jsonify(ok=False,error='Job not found'),404
+    response=jsonify(ok=True,job=result)
+    response.headers['Cache-Control']='no-store'
+    return response
+
+
 @app.get('/api/v1/ai/jobs/<job>')
 @app.get('/api/v1/ai/jobs/<job>/report')
 def get_external_ai_job(job):
@@ -4463,7 +4487,7 @@ def ai_write_credentials(role):
 def authenticate_ai_write(role='write'):
     prefix='PHOTO_TAGGER_AI_'+role.upper()
     token=ai_write_credentials(role)
-    others=[ai_write_credentials(r) for r in ('analyze','write','approve') if r!=role]+[PHOTO_TAGGER_JOB_API_TOKEN,os.environ.get('PHOTO_TAGGER_API_TOKEN','').strip(),os.environ.get('PHOTO_TAGGER_HOTEL_TAG_API_TOKEN','').strip()]
+    others=[ai_write_credentials(r) for r in ('analyze','write','approve','results') if r!=role]+[PHOTO_TAGGER_JOB_API_TOKEN,os.environ.get('PHOTO_TAGGER_API_TOKEN','').strip(),os.environ.get('PHOTO_TAGGER_HOTEL_TAG_API_TOKEN','').strip()]
     if os.environ.get('PHOTO_TAGGER_AI_WRITE_ENABLED','').lower()!='true' or os.environ.get(prefix+'_ENABLED','').lower()!='true' or len(token)<32 or token in others:
         return None,(jsonify(ok=False,error='Write or approval API disabled'),503)
     if not request.is_secure: return None,(jsonify(ok=False,error='HTTPS required'),403)
