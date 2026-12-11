@@ -310,7 +310,7 @@ def begin_sync(owner_key: str, space: str, path: str = CATALOG_DB_PATH) -> tuple
 
 
 def save_sync_batch(owner_key: str, space: str, run_id: str, records: list[tuple[dict, list, list]],
-                    next_offset: int, scanned_count: int, path: str = CATALOG_DB_PATH) -> None:
+                    next_offset: int, scanned_count: int, path: str = CATALOG_DB_PATH, *, partial: bool = False) -> None:
     if not records:
         return
     columns = list(records[0][0])
@@ -335,6 +335,8 @@ def save_sync_batch(owner_key: str, space: str, run_id: str, records: list[tuple
                 "INSERT OR IGNORE INTO photo_catalog_people(owner_key,space,photo_id,person_id,person_name) VALUES(?,?,?,?,?)",
                 [(owner_key, space, photo_id, person_id, name) for person_id, name in people],
             )
+        if partial:
+            return
         db.execute(
             "UPDATE photo_catalog_sync SET next_offset=?,scanned_count=?,updated_at=?,status='running',error=NULL "
             "WHERE owner_key=? AND space=? AND run_id=?",

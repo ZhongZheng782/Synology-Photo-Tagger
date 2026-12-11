@@ -482,6 +482,61 @@ def run_photo_catalog_sync(owner_key: str, space: str, run_id: str, offset: int,
             _photo_catalog_active.discard((owner_key, space))
 
 
+def refresh_catalog_date_range(nas, owner_key: str, space: str, start: date, end: date):
+    """Fetch only the requested wall-clock dates; commit after all pages succeed."""
+    if not 0 <= (end - start).days <= 30:
+        raise ValueError("Invalid date range")
+    if space != "personal":
+        raise ValueError("Partial refresh supports personal space only")
+    api_name = "SYNO.Foto.Browse.Item"
+    url, version = api_endpoint(nas, api_name)
+    first = int(datetime.combine(start, datetime_time.min, tzinfo=timezone.utc).timestamp())
+    last = int(datetime.combine(end + timedelta(days=1), datetime_time.min, tzinfo=timezone.utc).timestamp()) - 1
+    run_id = uuid.uuid4().hex
+    offset = 0
+    records = {}
+    while True:
+        payload = post_synology(nas.client, url, {
+            "api": api_name, "version": min(version, 2), "method": "list_with_filter",
+            "offset": offset, "limit": photo_catalog.PAGE_SIZE,
+            "sort_by": "takentime", "sort_direction": "asc",
+            "time": json.dumps([{"start_time": first, "end_time": last}]),
+            "item_type": json.dumps([-1]),
+            "additional": json.dumps(["thumbnail", "resolution", "gps", "address", "tag"]),
+            "_sid": nas.sid,
+        })
+        data = payload.get("data")
+        items = data.get("list") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise SynologyApiError("Invalid photo list")
+        summaries = {}
+        for item in items:
+            if not isinstance(item, dict) or not str(item.get("id", "")).isdigit():
+                raise SynologyApiError("Invalid photo ID")
+            taken = photo_taken_date(item_summary(item))
+            if taken is not None and start <= taken <= end:
+                summaries[str(item["id"])] = item
+        ids = [key for key in summaries if key not in records]
+        for i in range(0, len(ids), 20):
+            batch = ids[i:i + 20]
+            details = catalog_detail_batch(nas, url, version, api_name, batch)
+            for key in batch:
+                record = photo_catalog._catalog_record(summaries[key], details[key], owner_key, space, run_id)
+                if record[0]["photo_id"] != int(key):
+                    raise SynologyApiError("Photo detail ID mismatch")
+                records[key] = record
+        offset += len(items)
+        if len(items) < photo_catalog.PAGE_SIZE:
+            break
+        if offset >= 10000:
+            raise SynologyApiError("Partial refresh exceeds scan limit")
+    photo_catalog.save_sync_batch(owner_key, space, run_id, list(records.values()),
+                                  offset, len(records), partial=True)
+    return {"run_id": run_id, "mode": "partial", "status": "complete",
+            "date_from": start.isoformat(), "date_to": end.isoformat(),
+            "scanned_count": offset, "refreshed_count": len(records)}
+
+
 class SynologyApiError(Exception):
     def __init__(self, message: str, error_code: int | None = None, error_details: list | None = None):
         super().__init__(message)
