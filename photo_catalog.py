@@ -133,6 +133,12 @@ def initialize_catalog(path: str = CATALOG_DB_PATH) -> None:
             );
             CREATE INDEX IF NOT EXISTS photo_catalog_people_name
                 ON photo_catalog_people(owner_key, space, person_name, photo_id);
+            CREATE TABLE IF NOT EXISTS photo_catalog_partial_sync (
+                owner_key TEXT NOT NULL, space TEXT NOT NULL, run_id TEXT NOT NULL,
+                date_from TEXT NOT NULL, date_to TEXT NOT NULL, completed_at REAL NOT NULL,
+                scanned_count INTEGER NOT NULL, refreshed_count INTEGER NOT NULL,
+                PRIMARY KEY(owner_key,space,run_id)
+            );
             CREATE TABLE IF NOT EXISTS photo_catalog_sync (
                 owner_key TEXT NOT NULL,
                 space TEXT NOT NULL,
@@ -310,10 +316,10 @@ def begin_sync(owner_key: str, space: str, path: str = CATALOG_DB_PATH) -> tuple
 
 
 def save_sync_batch(owner_key: str, space: str, run_id: str, records: list[tuple[dict, list, list]],
-                    next_offset: int, scanned_count: int, path: str = CATALOG_DB_PATH, *, partial: bool = False) -> None:
-    if not records:
+                    next_offset: int, scanned_count: int, path: str = CATALOG_DB_PATH, *, partial: bool = False, date_range: tuple[str,str] | None = None) -> None:
+    if not records and not (partial and date_range):
         return
-    columns = list(records[0][0])
+    columns = list(records[0][0]) if records else []
     placeholders = ",".join("?" for _ in columns)
     updates = ",".join(f"{column}=excluded.{column}" for column in columns if column not in {"owner_key", "space", "photo_id"})
     sql = f"INSERT INTO photo_catalog({','.join(columns)}) VALUES({placeholders}) ON CONFLICT(owner_key,space,photo_id) DO UPDATE SET {updates}"
@@ -336,6 +342,9 @@ def save_sync_batch(owner_key: str, space: str, run_id: str, records: list[tuple
                 [(owner_key, space, photo_id, person_id, name) for person_id, name in people],
             )
         if partial:
+            if date_range:
+                db.execute("INSERT INTO photo_catalog_partial_sync VALUES(?,?,?,?,?,?,?,?)",
+                           (owner_key,space,run_id,*date_range,now,scanned_count,len(records)))
             return
         db.execute(
             "UPDATE photo_catalog_sync SET next_offset=?,scanned_count=?,updated_at=?,status='running',error=NULL "

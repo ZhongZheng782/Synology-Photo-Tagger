@@ -537,7 +537,7 @@ def refresh_catalog_date_range(nas, owner_key: str, space: str, start: date, end
         if offset >= 10000:
             raise SynologyApiError("Partial refresh exceeds scan limit")
     photo_catalog.save_sync_batch(owner_key, space, run_id, list(records.values()),
-                                  offset, len(records), partial=True)
+                                  offset, offset, partial=True, date_range=(start.isoformat(), end.isoformat()))
     return {"run_id": run_id, "mode": "partial", "status": "complete",
             "date_from": start.isoformat(), "date_to": end.isoformat(),
             "scanned_count": offset, "refreshed_count": len(records)}
@@ -4454,15 +4454,42 @@ def create_external_ai_job():
     owner,error=authenticate_ai_analysis()
     if error: return error
     if request.content_length is None or request.content_length>16384: return jsonify(ok=False,error='Invalid payload size'),400
+    body=request.get_json(silent=True)
+    key=request.headers.get('Idempotency-Key')
+    locked=False
+    lock_key=(owner,'personal')
     try:
+        criteria=ai_snapshot.normalize(body)
+        if not isinstance(key,str) or not 8<=len(key)<=128 or any(not 33<=ord(c)<=126 for c in key):
+            raise ValueError('invalid key')
+        # Replay existing immutable snapshots without network access or refresh.
+        with tag_job_db() as db:
+            old=db.execute('SELECT request_hash FROM ai_candidate_snapshots WHERE owner_key=? AND idem_hash=?',(owner,ai_snapshot.digest(key))).fetchone()
+        if old and old[0]!=ai_snapshot.digest(criteria):
+            return jsonify(ok=False,error='Idempotency conflict'),409
+        if not old:
+            with _photo_catalog_active_lock:
+                if lock_key in _photo_catalog_active:
+                    return jsonify(ok=False,error='Catalog sync already running'),409
+                _photo_catalog_active.add(lock_key)
+                locked=True
+            ctx=metadata_api_session_context()
+            if not ctx or ctx[0]!=owner:
+                return jsonify(ok=False,error='Trusted NAS session unavailable'),503
+            refresh_catalog_date_range(ctx[2],owner,'personal',date.fromisoformat(criteria['date_from']),date.fromisoformat(criteria['date_to']))
         with tag_job_db() as db, photo_catalog.connect_catalog(readonly=True) as catalog:
-            snapshot,replayed=ai_snapshot.create(db,catalog,owner,request.headers.get('Idempotency-Key'),request.get_json(silent=True),PHOTO_TAGGER_AI_PROFILE_VERSION)
+            snapshot,replayed=ai_snapshot.create(db,catalog,owner,key,body,PHOTO_TAGGER_AI_PROFILE_VERSION)
             ai_lifecycle.attach(db,owner,snapshot)
             result=ai_lifecycle.read(db,owner,snapshot['job_id'])
         return jsonify(ok=True,job=result,replayed=replayed),200 if replayed else 202
     except ValueError: return jsonify(ok=False,error='Invalid job criteria'),400
     except RuntimeError: return jsonify(ok=False,error='Catalog incomplete or idempotency conflict'),409
+    except (SynologyApiError, requests.exceptions.RequestException): return jsonify(ok=False,error='Partial catalog refresh failed'),502
     except sqlite3.Error: return jsonify(ok=False,error='Storage unavailable'),503
+    finally:
+        if locked:
+            with _photo_catalog_active_lock:
+                _photo_catalog_active.discard(lock_key)
 
 
 def run_external_ai_analysis(owner,job,nas_token):

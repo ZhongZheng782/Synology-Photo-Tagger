@@ -3,7 +3,7 @@ import hashlib
 import json
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 
 
 def canonical(value):
@@ -61,10 +61,17 @@ def create(db, catalog, owner, key, body, profile):
         return json.loads(old[1]),True
     catalog.execute('BEGIN')
     state=catalog.execute('SELECT status,last_success_at,run_id FROM photo_catalog_sync WHERE owner_key=? AND space=?',(owner,'personal')).fetchone()
-    if not state or state[0]!='complete' or state[1] is None:
+    partial=catalog.execute('SELECT run_id,completed_at FROM photo_catalog_partial_sync WHERE owner_key=? AND space=? AND date_from<=? AND date_to>=? ORDER BY completed_at DESC LIMIT 1',(owner,'personal',criteria['date_from'],criteria['date_to'])).fetchone()
+    if partial:
+        state=('complete',partial[1],partial[0])
+    elif not state or state[0]!='complete' or state[1] is None:
         raise RuntimeError('catalog incomplete')
     from photo_catalog import _date_epoch_bounds
-    start,end=_date_epoch_bounds(criteria['date_from'],criteria['date_to'])
+    if partial:
+        start=datetime.combine(date.fromisoformat(criteria['date_from']),datetime_time.min,tzinfo=timezone.utc).timestamp()
+        end=datetime.combine(date.fromisoformat(criteria['date_to'])+timedelta(days=1),datetime_time.min,tzinfo=timezone.utc).timestamp()-1
+    else:
+        start,end=_date_epoch_bounds(criteria['date_from'],criteria['date_to'])
     rows=catalog.execute('SELECT photo_id,filename,taken_time,country,city,state,county,district,town,village,route,landmark,latitude,longitude,metadata_synced_at,thumbnail_cache_key,thumbnail_unit_id,thumbnail_ready,thumbnail_size,description,indexed_time,filesize FROM photo_catalog WHERE owner_key=? AND space=? AND is_deleted=0 AND taken_time>=? AND taken_time<? ORDER BY taken_time DESC,photo_id DESC',(owner,'personal',start,end+1))
     processed={r[0] for r in db.execute('SELECT photo_id FROM photo_tagger_processed_versions WHERE owner_key=? AND space=? AND profile_version=?',(owner,'personal',profile))}
     selected=[]; matches=skipped=0

@@ -668,4 +668,4 @@ The request runs synchronously, using NAS date filters (1–31 days), and return
 HTTP 200 with run_id, scanned_count and refreshed_count after atomic UPSERT.
 HTTP 409 indicates a concurrent sync; HTTP 502 indicates refresh failure.
 It does not update the full sync checkpoint or success timestamp, nor modify NAS photos.
-Partial run persistence and automatic AI preflight are not yet implemented.
+Successful partial runs are recorded separately, including empty ranges. New AI jobs refresh the requested date range before snapshot creation; idempotent replays reuse the original snapshot. Partial snapshots use Synology wall-clock date bounds.

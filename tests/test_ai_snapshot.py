@@ -35,3 +35,17 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaises(ValueError): self.make(b)
     def test_empty_and_profile(self):
         p,_=self.make({**self.body,'location':'none'}); self.assertEqual(p['status'],'empty'); self.assertFalse(p['truncated'])
+
+    def test_partial_without_full_sync_and_wall_clock_boundary(self):
+        from datetime import datetime, timezone
+        stamp=datetime(2026,12,11,23,59,tzinfo=timezone.utc).timestamp()
+        record=c._catalog_record({'id':8,'time':stamp,'filename':'today.jpg'},{},'new','personal','partial')
+        c.save_sync_batch('new','personal','partial',[record],1,1,self.path,partial=True,date_range=('2026-12-11','2026-12-11'))
+        result,_=self.make(dict(date_from='2026-12-11',date_to='2026-12-11'),owner='new')
+        self.assertEqual(result['candidate_count'],1)
+        self.assertEqual(result['catalog_run_id'],'partial')
+        self.assertEqual(c.sync_status('new','personal',self.path)['status'],'empty')
+    def test_empty_partial_refresh(self):
+        c.save_sync_batch('new','personal','empty',[],0,0,self.path,partial=True,date_range=('2026-12-11','2026-12-11'))
+        result,_=self.make(dict(date_from='2026-12-11',date_to='2026-12-11'),owner='new')
+        self.assertEqual(result['status'],'empty')
