@@ -66,3 +66,56 @@ class ExternalCatalogTests(unittest.TestCase):
         queue.return_value = ({"ok": True}, 202)
         self.assertEqual(self.call("POST", "sync", json={}).status_code, 202)
         queue.assert_called_once_with("owner", "personal", "token")
+
+
+    @patch.object(tagger, "refresh_catalog_date_range")
+    @patch.object(tagger, "metadata_api_session_context")
+    def test_partial_sync_route(self, context, refresh):
+        context.return_value = ("owner", "token", Mock())
+        refresh.return_value = {"mode": "partial", "status": "complete", "refreshed_count": 6}
+        body = {"mode": "partial", "date_from": "2026-12-11", "date_to": "2026-12-11"}
+        self.assertEqual(self.call("POST", "sync", json=body).status_code, 200)
+        self.assertEqual(refresh.call_count, 1)
+        self.assertNotIn(("owner", "personal"), tagger._photo_catalog_active)
+        with patch.object(tagger, "_photo_catalog_active", {("owner", "personal")}):
+            self.assertEqual(self.call("POST", "sync", json=body).status_code, 409)
+        self.assertEqual(self.call("POST", "sync", json={**body, "date_to": "2027-02-01"}).status_code, 400)
+        refresh.side_effect = tagger.SynologyApiError("test")
+        self.assertEqual(self.call("POST", "sync", json=body).status_code, 502)
+        self.assertNotIn(("owner", "personal"), tagger._photo_catalog_active)
+
+
+class PartialCatalogTests(unittest.TestCase):
+    def test_partial_upsert_does_not_change_full_checkpoint(self):
+        import photo_catalog as c
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "catalog.sqlite3")
+            c.initialize_catalog(path)
+            run, _, _, _ = c.begin_sync("owner", "personal", path)
+            old = c._catalog_record({"id": 1, "filename": "old.jpg"}, {}, "owner", "personal", run)
+            c.save_sync_batch("owner", "personal", run, [old], 1, 1, path)
+            c.finish_sync("owner", "personal", run, 1, 1, path)
+            before = c.sync_status("owner", "personal", path)
+            fresh = c._catalog_record({"id": 2, "filename": "today.jpg"}, {}, "owner", "personal", "partial")
+            c.save_sync_batch("owner", "personal", "partial", [fresh], 1, 1, path, partial=True)
+            after = c.sync_status("owner", "personal", path)
+            self.assertEqual(after.pop("photo_count"), 2)
+            self.assertEqual(before.pop("photo_count"), 1)
+            self.assertEqual(before, after)
+
+    @patch.object(tagger.photo_catalog, "save_sync_batch")
+    @patch.object(tagger, "catalog_detail_batch")
+    @patch.object(tagger, "post_synology")
+    @patch.object(tagger, "api_endpoint", return_value=("https://nas.example", 2))
+    def test_date_filter_and_dedup(self, endpoint, post, detail, save):
+        from datetime import date, datetime, timezone
+        stamp = int(datetime(2026, 12, 11, tzinfo=timezone.utc).timestamp())
+        item = {"id": 7, "time": stamp, "filename": "today.jpg"}
+        post.return_value = {"data": {"list": [item, item, {"id": 8, "time": stamp-1}]}}
+        detail.return_value = {"7": item}
+        result = tagger.refresh_catalog_date_range(Mock(), "owner", "personal", date(2026,12,11), date(2026,12,11))
+        self.assertEqual(result["refreshed_count"], 1)
+        params = post.call_args.args[2]
+        self.assertEqual(params["method"], "list_with_filter")
+        self.assertEqual(json.loads(params["time"])[0]["start_time"], stamp)
+        self.assertTrue(save.call_args.kwargs["partial"])

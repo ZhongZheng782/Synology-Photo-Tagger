@@ -658,3 +658,14 @@ POST JSON: {"source":"gmail","evidence_type":"booking_confirmation","hotel_name"
 ### v0.4.32 — 5000 張候選上限
 
 一般 AI 標記、AI 標記版本升級與旅行住宿工作均可選擇最多 5000 張候選。一般 NAS 清單掃描上限同步擴大至 100 頁；旅行住宿工作仍只查本機 metadata catalog，最多取回 10,000 筆符合項目，再依指定候選上限建立固定快照。
+
+
+### Partial Catalog Refresh (prototype)
+
+Existing catalog:sync authorization also supports POST /api/v1/catalog/sync with
+JSON `{"space":"personal","mode":"partial","date_from":"2026-12-11","date_to":"2026-12-11"}`.
+The request runs synchronously, using NAS date filters (1–31 days), and returns
+HTTP 200 with run_id, scanned_count and refreshed_count after atomic UPSERT.
+HTTP 409 indicates a concurrent sync; HTTP 502 indicates refresh failure.
+It does not update the full sync checkpoint or success timestamp, nor modify NAS photos.
+Partial run persistence and automatic AI preflight are not yet implemented.
