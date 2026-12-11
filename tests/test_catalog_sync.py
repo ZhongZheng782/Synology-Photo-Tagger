@@ -68,6 +68,23 @@ class ExternalCatalogTests(unittest.TestCase):
         queue.assert_called_once_with("owner", "personal", "token")
 
 
+    @patch.object(tagger, "refresh_catalog_date_range")
+    @patch.object(tagger, "metadata_api_session_context")
+    def test_partial_sync_route(self, context, refresh):
+        context.return_value = ("owner", "token", Mock())
+        refresh.return_value = {"mode": "partial", "status": "complete", "refreshed_count": 6}
+        body = {"mode": "partial", "date_from": "2026-12-11", "date_to": "2026-12-11"}
+        self.assertEqual(self.call("POST", "sync", json=body).status_code, 200)
+        self.assertEqual(refresh.call_count, 1)
+        self.assertNotIn(("owner", "personal"), tagger._photo_catalog_active)
+        with patch.object(tagger, "_photo_catalog_active", {("owner", "personal")}):
+            self.assertEqual(self.call("POST", "sync", json=body).status_code, 409)
+        self.assertEqual(self.call("POST", "sync", json={**body, "date_to": "2027-02-01"}).status_code, 400)
+        refresh.side_effect = tagger.SynologyApiError("test")
+        self.assertEqual(self.call("POST", "sync", json=body).status_code, 502)
+        self.assertNotIn(("owner", "personal"), tagger._photo_catalog_active)
+
+
 class PartialCatalogTests(unittest.TestCase):
     def test_partial_upsert_does_not_change_full_checkpoint(self):
         import photo_catalog as c
