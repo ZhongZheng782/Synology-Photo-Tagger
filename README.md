@@ -680,3 +680,11 @@ Successful partial runs are recorded separately, including empty ranges. New AI 
 
 #### Bounded combined mode and safe retry (offline)
 All three modes can execute the existing private analysis worker. Description-bearing modes use a small general/medical vocabulary rather than arbitrary prose, and combined mode accepts only bounded generic tags. Existing descriptions are never replaced by the external plan. Write status is readable by the authorized owner; a fresh preview is allowed for a known pre-write conflict, or a nonoverlapping later batch, but uncertain outcomes block further writes for the job. No automatic replay of an ambiguous NAS write. The separate approval and description-write gate remain mandatory. Production atomicity and live behavior are not verified.
+
+
+### Long-term external API boundary — original images
+External consumers (including Healthy and FamilyHealthyCheck) should request scoped metadata, analysis jobs, approved writes and minimal structured results, not original image bytes. Keep original retrieval internal to Photo Tagger and its private MLX workflow. Do not introduce a new general-purpose original download endpoint or expand metadata/analyze credentials to download images.
+- Compatibility: preserve existing authorized integrations until their actual endpoints, callers and replacement requirements are verified. The current browser-session original-check returns format/size only, not image bytes; do not confuse it with a download API.
+- Migration: inventory actual callers and runtime usage (without logging photo content or secrets), validate equivalent structured outputs and provenance, migrate consumers, then verify zero remaining dependencies through a representative operating cycle and obtain explicit cutover approval.
+- Retirement: disable only the verified external original-byte interface after migration and regression checks; preserve metadata, analysis, authorized writes and internal retrieval. No fixed sunset date is assumed. Never disable internal retrieval as a side effect.
+- Medical import: if retention of original evidence remains required, resolve it separately within the authorized health-data boundary through a trusted worker; no general-purpose export API, central raw image relay or loss of required evidence. The migration plan does not itself authorize data transfer or deletion.
