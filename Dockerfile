@@ -45,7 +45,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py photo_catalog.py ai_snapshot.py ai_lifecycle.py ai_write.py ./
+COPY app.py photo_catalog.py ai_snapshot.py ai_lifecycle.py ai_write.py deep_analysis.py deep_api.py ./
 COPY scripts ./scripts
 COPY templates ./templates
 COPY static ./static

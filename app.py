@@ -30,6 +30,7 @@ import photo_catalog
 import ai_snapshot
 import ai_lifecycle
 import ai_write
+import deep_api
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("APP_SECRET_KEY") or secrets.token_hex(32)
@@ -5740,7 +5741,7 @@ def photo_analysis_job_status(task_id: str):
         })
 
 
-def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
+def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False, deep_identity: dict | None = None):
     """Stream one NAS original to the private MLX server and return suggestions only."""
     nas = current_nas_session()
     if not nas:
@@ -5751,6 +5752,8 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
     space = request.args.get("space", "personal")
     cache_key = request.args.get("cache_key", "")
     unit_id = request.args.get("unit_id", str(photo_id))
+    if deep_identity is not None and (not external_ai or space!="personal" or cache_key or request.args.get("unit_id") is not None or not deep_api.local_ready()):
+        return jsonify(ok=False,error="Deep analysis unavailable"),503
     if space not in {"personal", "shared"}:
         return jsonify({"ok": False, "error": "空間類型無效。"}), 400
     if cache_key and (
@@ -5789,6 +5792,11 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
         items = item_data.get("list") if isinstance(item_data, dict) else None
         item = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
         additional = item.get("additional") if isinstance(item.get("additional"), dict) else {}
+        if deep_identity is not None:
+            actual=dict(photo_id=item.get("id"),filename=item.get("filename"),taken_time=item.get("time"),filesize=item.get("filesize"))
+            tags=additional.get("tag")
+            if actual!=deep_identity or not isinstance(tags,list) or not any(isinstance(t,dict) and t.get("name")=="健檢" for t in tags):
+                return jsonify(ok=False,error="Photo identity or tag changed"),409
         metadata = item_metadata(item)
         known_people = metadata.get("people", [])
         known_tags = [name for name in photo_tag_vocabulary(nas, space) if photo_tagger_version_number(name) is None]
@@ -5831,8 +5839,11 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
             },
             stream=True,
             timeout=(4, 60),
+            allow_redirects=False if deep_identity is not None else True,
         )
         nas_response.raise_for_status()
+        if deep_identity is not None and nas_response.status_code!=200:
+            return jsonify(ok=False,error="Unexpected photo response"),502
         upstream_type = nas_response.headers.get("Content-Type", "").split(";", 1)[0].lower()
         content_length = nas_response.headers.get("Content-Length")
         if content_length and content_length.isdigit() and int(content_length) > MAX_PHOTO_ANALYSIS_BYTES:
@@ -5903,11 +5914,16 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
             + "。description 應自然帶出最具體的已提供地名或地標，讓照片描述更明確；"
             "可在畫面內容吻合時使用地標正式名稱，但不可只憑座標推斷畫面中建築或景物的身分。"
         )
+    if deep_identity is not None:
+        # No personal metadata is included in the prompt. The same existing image
+        # request queues local GLM OCR when the visual classification is a document.
+        analysis_prompt='判斷照片是否為掃描文件或表格，只輸出 JSON，description 使用「掃描文件」或「非文件」，tags 為空陣列。不轉錄姓名或數值。'
+        if not deep_api.local_ready(): return jsonify(ok=False,error="Deep analysis unavailable"),503
     try:
         mlx_response = requests.post(
             f"{MLX_SERVER_URL}/photo-analyze",
             headers={"X-API-Key": MLX_SERVER_API_KEY, "X-App-Name": "Synology-Photo-Tagger"},
-            data={"prompt": analysis_prompt, "model": MLX_MODEL, "ocr_engine": "" if external_ai else MLX_OCR_ENGINE},
+            data={"prompt": analysis_prompt, "model": MLX_MODEL, "ocr_engine": "glm" if deep_identity is not None else ("" if external_ai else MLX_OCR_ENGINE)},
             files={"file": (f"photo-{photo_id}.{extension}", io.BytesIO(image_bytes), mime_type)},
             timeout=(8, MLX_TIMEOUT_SECONDS),
             allow_redirects=False,
@@ -5954,6 +5970,11 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
     except ValueError:
         return jsonify({"ok": False, "error": "MLX 分析服務回傳格式無效。"}), 502
 
+    if deep_identity is not None:
+        ocr=result.get("ocr") if isinstance(result,dict) else None
+        if not isinstance(ocr,dict) or ocr.get("status") not in ("queued","running") or ocr.get("engine")!="glm" or not isinstance(ocr.get("task_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",ocr["task_id"]):
+            return jsonify(ok=False,error="Expected local OCR task unavailable"),502
+        return jsonify(ok=True,ocr_task=ocr["task_id"])
     if external_ai and (not isinstance(result, dict) or "ocr" not in result or result["ocr"] is not None):
         return jsonify({"ok": False, "error": "Private MLX returned unexpected OCR state."}), 502
     output = result.get("output") if isinstance(result, dict) else None
@@ -6298,4 +6319,8 @@ def photo_ocr_status(task_id: str):
         return jsonify({"ok": False, "error": "無法查詢 Mac-mini OCR 工作狀態。"}), 502
 
 
+deep_api.register(app, owner_context=metadata_api_owner_context, session_context=metadata_api_session_context,
+                  credential_reader=ai_write_credentials, live_photo=ai_live_photo,
+                  analyze=_perform_photo_analysis, poll=photo_ocr_status,
+                  legacy_token=PHOTO_TAGGER_JOB_API_TOKEN)
 threading.Thread(target=tag_schedule_worker, name="tag-job-scheduler", daemon=True).start()
