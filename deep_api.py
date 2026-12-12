@@ -30,7 +30,14 @@ def register(app, *, owner_context, session_context, credential_reader, live_pho
 
     def policy(owner, photo):
         # Trusted operator config; never accept mappings or scopes from a caller.
-        cfg=json.loads(os.environ.get("PHOTO_TAGGER_DEEP_POLICY","{}"))
+        policy_file=os.environ.get("PHOTO_TAGGER_DEEP_POLICY_FILE","")
+        if policy_file:
+            try:
+                with open(policy_file,encoding="utf-8") as stream: raw=stream.read(262145)
+            except OSError as exc: raise ValueError("policy unavailable") from exc
+            if len(raw)>262144: raise ValueError("policy too large")
+        else: raw=os.environ.get("PHOTO_TAGGER_DEEP_POLICY","{}")
+        cfg=json.loads(raw)
         if not isinstance(cfg,dict) or cfg.get("owner")!=owner: raise ValueError()
         entry=cfg.get("photos",{}).get(str(photo))
         if not isinstance(entry,dict) or set(entry)!={"identity","members"}: raise ValueError()
@@ -40,6 +47,12 @@ def register(app, *, owner_context, session_context, credential_reader, live_pho
         if not isinstance(members,dict) or not members or len(members)>16 or any(not isinstance(k,str) or not k or not isinstance(v,str) or not v for k,v in members.items()): raise ValueError()
         digest=hashlib.sha256(json.dumps(entry,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
         return identity,members,digest
+
+    def check_live(ctx,owner,photo,identity):
+        if not ctx or ctx[0]!=owner: raise RuntimeError()
+        live=live_photo(ctx[2],photo)
+        actual=dict(photo_id=live["photo_id"],filename=live["filename"],taken_time=live["time"],filesize=live["filesize"])
+        if actual!=identity or "健檢" not in {t[1] for t in live["tags"]}: raise RuntimeError()
 
     def auth(scope):
         secret=token()
@@ -96,10 +109,7 @@ def register(app, *, owner_context, session_context, credential_reader, live_pho
             jobs[ident]=job
         try:
             ctx=session_context()
-            if not ctx or ctx[0]!=owner: raise RuntimeError()
-            live=live_photo(ctx[2],photo)
-            actual=dict(photo_id=live["photo_id"],filename=live["filename"],taken_time=live["time"],filesize=live["filesize"])
-            if actual!=identity or "健檢" not in {t[1] for t in live["tags"]}: raise RuntimeError()
+            check_live(ctx,owner,photo,identity)
             data=internal_response(analyze,f"/api/photos/{photo}/analyze?space=personal",ctx[1],photo,external_ai=True,deep_identity=identity)
             task=data.get("ocr_task")
             if not isinstance(task,str) or not re.fullmatch(r"[0-9a-f]{32}",task): raise RuntimeError()
@@ -125,7 +135,7 @@ def register(app, *, owner_context, session_context, credential_reader, live_pho
             return jsonify(ok=True,job_id=ident,status=state)
         try:
             ctx=session_context()
-            if not ctx or ctx[0]!=owner: raise RuntimeError()
+            check_live(ctx,owner,photo,identity)
             data=internal_response(poll,f"/api/photo-ocr/{task}",ctx[1],task)
             status=data.get("status")
             if status in ("queued","running"): return jsonify(ok=True,job_id=ident,status=status)
@@ -142,6 +152,7 @@ def register(app, *, owner_context, session_context, credential_reader, live_pho
             current,error=auth("deep:results")
             if error: return error
             if current!=owner or policy(owner,photo)[2]!=digest: return jsonify(ok=False,error="Policy changed"),403
+            check_live(session_context(),owner,photo,identity)
             with lock:
                 if jobs.get(ident) is not job or job["expires"]<=time.monotonic(): return jsonify(ok=False,error="Job expired"),404
                 job["status"]="complete"

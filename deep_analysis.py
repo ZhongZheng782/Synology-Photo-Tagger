@@ -68,27 +68,48 @@ METRIC_LABELS = {
 }
 
 def from_ocr_table(text, photo_id, member_aliases):
-    """Parse explicit long-form Markdown tables only; reject ambiguous layout.
+    """Parse explicit long or row-oriented wide Markdown tables; reject ambiguity.
 
     Alias mapping is trusted configuration, not supplied by the OCR model.
-    No raw OCR or patient name is returned. Wide/merged tables require review.
+    No raw OCR or patient name is returned. Merged or unknown layouts require review.
     """
     if not isinstance(text,str) or len(text)>200000 or not isinstance(member_aliases,dict) or not member_aliases:
         raise ValueError("invalid table input")
     if any(not isinstance(k,str) or not k or not isinstance(v,str) or not v for k,v in member_aliases.items()):
         raise ValueError("invalid member mapping")
-    grouped={}; active=False; found=False; count=0
+    grouped={}; active=False; found=False; count=0; wide=None
     for line in text.splitlines():
         if not line.strip().startswith("|"):
-            active=False
+            active=False; wide=None
             continue
-        cells=tuple(c.strip() for c in line.strip().strip("|").split("|"))
+        stripped=line.strip()
+        if not stripped.endswith("|"): raise ValueError("incomplete table row")
+        cells=tuple(c.strip() for c in stripped[1:-1].split("|"))
         if cells==TABLE_HEADERS:
-            active=True; found=True; continue
+            active=True; found=True; wide=None; continue
+        if cells[:2]==("受檢者","檢查日期") and len(cells)>2:
+            columns=[]
+            for header in cells[2:]:
+                match=re.fullmatch(r"(.+?)\s*[（(]([^()（）]+)[）)]",header)
+                if not match or match.group(1).strip() not in METRIC_LABELS: raise ValueError("unknown column")
+                metric=METRIC_LABELS[match.group(1).strip()]
+                if match.group(2)!=UNITS[metric]: raise ValueError("unit mismatch")
+                columns.append(metric)
+            if len(set(columns))!=len(columns): raise ValueError("duplicate column")
+            wide=columns; active=True; found=True; continue
         if not active:
             # Any other table makes the document ambiguous for this strict pilot.
             raise ValueError("unsupported table layout")
-        if len(cells)==5 and all(re.fullmatch(r":?-{3,}:?",c) for c in cells):
+        if len(cells)==(len(wide)+2 if wide is not None else 5) and all(re.fullmatch(r":?-{3,}:?",c) for c in cells):
+            continue
+        if wide is not None:
+            if len(cells)!=len(wide)+2 or cells[0] not in member_aliases: raise ValueError("ambiguous wide row")
+            key=(member_aliases[cells[0]],cells[1])
+            for metric,value in zip(wide,cells[2:]):
+                if value in ("","-","—"): continue
+                grouped.setdefault(key,[]).append(dict(metric=metric,value=value,unit=UNITS[metric]))
+                count+=1
+                if count>1100: raise ValueError("table too large")
             continue
         if len(cells)!=5:
             raise ValueError("ambiguous columns")

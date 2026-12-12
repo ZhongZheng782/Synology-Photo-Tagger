@@ -65,3 +65,26 @@ class DeepApiTests(unittest.TestCase):
         self.assertEqual(result["records"][1]["measurements"][0]["value"],"100")
         for text in (TABLE.replace("B |","C |"),TABLE.replace("mg/dL","mmol/L"),TABLE.replace("受檢者","姓名"),TABLE+TABLE):
             with self.assertRaises(ValueError):from_ocr_table(text,42,{"A":"a","B":"b"})
+
+    def test_wide_table_and_blank_cells(self):
+        wide="""| 受檢者 | 檢查日期 | HbA1c (%) | LDL (mg/dL) |
+|---|---|---|---|
+| A | 2026-01-01 | 5.5 | |
+| B | 2026-01-01 | | 100 |
+"""
+        result=from_ocr_table(wide,42,{"A":"a","B":"b"})
+        self.assertEqual([r["measurements"][0]["metric"] for r in result["records"]],["hba1c","ldl"])
+        with self.assertRaises(ValueError): from_ocr_table(wide.replace("LDL (mg/dL)","LDL (mmol/L)"),42,{"A":"a","B":"b"})
+        with self.assertRaises(ValueError): from_ocr_table(wide.replace("| B |","|   |"),42,{"A":"a","B":"b"})
+    def test_source_revoked_after_submit(self):
+        job=self.create().get_json()["job_id"]
+        self.live.return_value["tags"]=[]
+        self.assertEqual(self.get(job).status_code,502)
+        self.poll.assert_not_called()
+    def test_result_retry_does_not_resubmit(self):
+        job=self.create().get_json()["job_id"]
+        self.poll.side_effect=RuntimeError("synthetic timeout")
+        self.assertEqual(self.get(job).status_code,502)
+        self.poll.side_effect=lambda *a,**k:jsonify(ok=True,status="complete",ocr=dict(engine="glm",text=TABLE))
+        self.assertEqual(self.get(job).get_json()["status"],"complete")
+        self.analyze.assert_called_once()
