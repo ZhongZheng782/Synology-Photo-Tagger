@@ -4467,7 +4467,7 @@ def create_external_ai_job():
             old=db.execute('SELECT request_hash FROM ai_candidate_snapshots WHERE owner_key=? AND idem_hash=?',(owner,ai_snapshot.digest(key))).fetchone()
         if old and old[0]!=ai_snapshot.digest(criteria):
             return jsonify(ok=False,error='Idempotency conflict'),409
-        if not old:
+        if not old and 'date_from' in criteria:
             with _photo_catalog_active_lock:
                 if lock_key in _photo_catalog_active:
                     return jsonify(ok=False,error='Catalog sync already running'),409
@@ -4500,11 +4500,16 @@ def run_external_ai_analysis(owner,job,nas_token):
             if (os.environ.get('PHOTO_TAGGER_AI_ANALYZE_ENABLED','').lower()!='true' or os.environ.get('PHOTO_TAGGER_AI_PRIVATE_MLX_VERIFIED','').lower()!='true' or 'ai:analyze' not in os.environ.get('PHOTO_TAGGER_AI_ANALYZE_SCOPES','').split(',') or not ctx or ctx[0]!=owner):
                 with tag_job_db() as db: db.execute("UPDATE ai_runs SET status='paused' WHERE id=? AND owner_key=?",(job,owner))
                 return
-            with tag_job_db() as db: photo_id=ai_lifecycle.claim(db,owner,job)
+            with tag_job_db() as db:
+                info=ai_lifecycle.read(db,owner,job)
+                if not info: return
+                mode=info.get('criteria',{}).get('mode','tag_only')
+                photo_id=ai_lifecycle.claim(db,owner,job)
             if photo_id is None: return
             result=None
             try:
-                with app.test_request_context(f'/api/photos/{photo_id}/analyze?space=personal&task=photo'):
+                task='medical_description' if mode in ('description_only','both') else 'photo'
+                with app.test_request_context(f'/api/photos/{photo_id}/analyze?space=personal&task={task}'):
                     session['nas_session_token']=nas_token
                     response=_perform_photo_analysis(photo_id, external_ai=True)
                 obj,code=response if isinstance(response,tuple) else (response,200)
@@ -4515,7 +4520,12 @@ def run_external_ai_analysis(owner,job,nas_token):
                     if analysis.get('description') or tags:
                         result={'has_description':bool(analysis.get('description')),'proposed_tag_count':min(len(tags),8) if isinstance(tags,list) else 0}
                         proposal={'description':str(analysis.get('description') or '')[:1000], 'tags': [t.strip() for t in tags[:8] if isinstance(t,str) and t.strip() and len(t.strip())<=64 and not any(ord(c)<32 for c in t) and photo_tagger_version_number(t) is None] if isinstance(tags,list) else []}
-                        result['_proposal']=proposal
+                        if mode in ('description_only','both'):
+                            proposal['description']=ai_description_proposal(proposal)
+                            # The initial medical pilot never retains free-form tags.
+                            proposal['tags']=[]
+                            result={'has_description':bool(proposal['description']),'proposed_tag_count':0} if proposal['description'] else None
+                        if result: result['_proposal']=proposal
             except Exception:
                 pass
             with tag_job_db() as db: ai_lifecycle.finish(db,job,photo_id,result)
@@ -4570,6 +4580,10 @@ def control_external_ai_job(job,action):
     with tag_job_db() as db:
         if not ai_lifecycle.read(db,owner,job): return jsonify(ok=False,error='Job not found'),404
     if action!='pause':
+        with tag_job_db() as db:
+            job_info=ai_lifecycle.read(db,owner,job)
+        if job_info and job_info.get('criteria',{}).get('mode')=='both':
+            return jsonify(ok=False,error='Combined analysis not enabled for description pilot'),409
         # Private MLX must explicitly be configured with OCR disabled; fail closed.
         if not MLX_SERVER_API_KEY or os.environ.get('PHOTO_TAGGER_AI_PRIVATE_MLX_VERIFIED','').lower()!='true': return jsonify(ok=False,error='Private MLX not verified'),503
         ctx=metadata_api_session_context()
@@ -4604,6 +4618,21 @@ def authenticate_ai_write(role='write'):
     return ctx[0],None
 
 
+def ai_description_write_enabled():
+    return os.environ.get('PHOTO_TAGGER_AI_DESCRIPTION_WRITE_ENABLED','').lower()=='true'
+
+
+AI_SAFE_MEDICAL_DESCRIPTIONS={'健康檢查報告','健康檢查結果及檢驗項目明細','健康檢查血液生化檢驗報告',
+    '血壓及心率量測紀錄','超音波檢查影像紀錄','尿液常規檢驗報告','醫療文件'}
+
+
+def ai_description_proposal(proposal):
+    # Initial privacy-safe pilot: only generic, non-identifying document categories.
+    # Free-form model descriptions must not be exposed or auto-written before review.
+    value=proposal.get('description')
+    return value.strip() if isinstance(value,str) and value.strip() in AI_SAFE_MEDICAL_DESCRIPTIONS else ''
+
+
 def ai_live_photo(nas,photo_id):
     api='SYNO.Foto.Browse.Item'; url,version=api_endpoint(nas,api)
     data=post_synology(nas.client,url,dict(api=api,version=version,method='get',id=json.dumps([photo_id]),additional=json.dumps(['description','tag','gps','address','thumbnail']),_sid=nas.sid)).get('data')
@@ -4636,11 +4665,19 @@ def external_ai_write_preview(job):
                 live=ai_live_photo(ctx[2],i); original=candidates[i]
                 if live['filename']!=original.get('filename') or live['time']!=original.get('taken_time') or live['filesize']!=original.get('filesize'): raise RuntimeError('Photo identity changed')
                 existing={t[1].casefold() for t in live['tags']}; clean=[]
+                if not set(snapshot.get('criteria',{}).get('tags',[])).issubset(existing): raise RuntimeError('Photo tag changed')
                 for tag in proposal['tags']:
                     if tag.casefold() not in existing and tag.casefold() not in {t.casefold() for t in clean}: clean.append(tag)
-                # Tag-only pilot: never overwrite or create descriptions until T5 verifies atomicity.
-                if clean: rows.append(dict(photo_id=i,before_digest=ai_snapshot.digest(live),tags=clean))
-        if not rows: return jsonify(ok=False,error='No new tags'),409
+                mode=snapshot.get('criteria',{}).get('mode','tag_only')
+                if mode=='description_only': clean=[]
+                desc=ai_description_proposal(proposal) if mode in ('description_only','both') and not live['description'].strip() else ''
+                if mode in ('description_only','both') and not ai_description_write_enabled():
+                    raise RuntimeError('Description writes disabled')
+                if clean or desc:
+                    row=dict(photo_id=i,before_digest=ai_snapshot.digest(live),tags=clean)
+                    if desc: row['description_digest']=ai_snapshot.digest(desc)
+                    rows.append(row)
+        if not rows: return jsonify(ok=False,error='No eligible changes'),409
         with tag_job_db() as db: plan=ai_write.preview(db,owner,job,rows,snapshot['snapshot_digest'])
         return jsonify(ok=True,plan=plan),200
     except (RuntimeError,LookupError,ValueError,SynologyApiError,requests.exceptions.RequestException): return jsonify(ok=False,error='Preview unavailable or stale'),409
@@ -4683,16 +4720,23 @@ def external_ai_apply(job):
                 current_owner=metadata_api_owner_context()
                 if os.environ.get('PHOTO_TAGGER_AI_WRITE_ENABLED','').lower()!='true' or 'ai:write' not in os.environ.get('PHOTO_TAGGER_AI_WRITE_SCOPES','').split(',') or not current_owner or current_owner[0]!=owner: raise RuntimeError('Write revoked')
                 before=ai_live_photo(ctx[2],i)
+                desc=''
+                if row.get('description_digest'):
+                    if not ai_description_write_enabled() or before['description'].strip(): raise RuntimeError('Description write unavailable')
+                    with tag_job_db() as db:
+                        item=db.execute("SELECT result FROM ai_run_items WHERE job_id=? AND photo_id=? AND status='analyzed'",(job,i)).fetchone()
+                    desc=ai_description_proposal(json.loads(item[0]).get('_proposal',{})) if item and item[0] else ''
+                    if not desc or ai_snapshot.digest(desc)!=row['description_digest']: raise RuntimeError('Description proposal changed')
                 if ai_snapshot.digest(before)==row['before_digest']:
                     with tag_job_db() as db: ai_write.outcome(db,ident,i,'writing')
                     status='uncertain'
-                    with app.test_request_context(f'/api/photos/{i}/write-analysis?space=personal',method='POST',json={'confirmed':True,'description':'','tags':row['tags'],'preserve_existing_description':True}):
+                    with app.test_request_context(f'/api/photos/{i}/write-analysis?space=personal',method='POST',json={'confirmed':True,'description':desc,'tags':row['tags'],'preserve_existing_description':True,'strict_empty_description':bool(desc)}):
                         session['nas_session_token']=ctx[1]; response=write_photo_analysis(i)
                     obj,code=response if isinstance(response,tuple) else (response,200)
                     written=obj.get_json(silent=True) or {}
                     after=ai_live_photo(ctx[2],i); old={tuple(t) for t in before['tags']}; new={tuple(t) for t in after['tags']}; added=new-old
-                    if code<400 and written.get('ok') is True and written.get('tags_verified') is True and old<=new and after['description']==before['description'] and {t[1].casefold() for t in added}=={t.casefold() for t in row['tags']} and set(written.get('tags_added_ids',[]))=={t[0] for t in added}:
-                        status='verified'; verified={'added_tags':sorted(added),'after_digest':ai_snapshot.digest(after)}
+                    if code<400 and written.get('ok') is True and written.get('tags_verified') is True and old<=new and after['description']==(desc or before['description']) and (not desc or written.get('description_verified') is True) and {t[1].casefold() for t in added}=={t.casefold() for t in row['tags']} and set(written.get('tags_added_ids',[]))=={t[0] for t in added}:
+                        status='verified'; verified={'added_tags':sorted(added),'after_digest':ai_snapshot.digest(after),'description_written':bool(desc)}
             except Exception: pass
             with tag_job_db() as db: ai_write.outcome(db,ident,i,status,verified)
             results.append(dict(photo_id=i,status=status))
@@ -4719,6 +4763,7 @@ def external_ai_undo_preview(job):
             rows=[]
             for r in db.execute("SELECT photo_id,result FROM ai_write_items WHERE plan_id=? AND status='verified' ORDER BY photo_id",(ident,)):
                 evidence=json.loads(r[1]); live=ai_live_photo(ctx[2],r[0])
+                if evidence.get('description_written'): raise RuntimeError('Description undo requires manual review')
                 if ai_snapshot.digest(live)!=evidence['after_digest']: raise RuntimeError('Metadata changed')
                 rows.append(dict(photo_id=r[0],added_tags=evidence['added_tags'],after_digest=evidence['after_digest']))
         if not rows: raise RuntimeError('No undo candidates')
@@ -5814,11 +5859,16 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
     analysis_task = request.args.get("task")
     analysis_prompt = (SHOPPING_JOB_PROMPT if analysis_task == "shopping" else
                        TRAVEL_STAY_PROMPT if analysis_task == "travel_stay" else PHOTO_ANALYSIS_PROMPT)
-    if known_tags:
+    medical_pilot=external_ai and analysis_task=="medical_description"
+    if medical_pilot:
+        analysis_prompt = ('只依照片可見內容分類，不辨識人物、姓名、數值、診斷或其他個資。'
+                           'description 必須逐字選擇下列一項：'+'、'.join(sorted(AI_SAFE_MEDICAL_DESCRIPTIONS))+
+                           '。如果無法判斷或不屬於上述類型，description 留空。只回傳 JSON 物件，欄位 description 與 tags，tags 必須為空陣列。')
+    if known_tags and not medical_pilot:
         analysis_prompt += "\n目前登入者在此 Synology Photos 空間的既有標籤（只能在符合照片內容時重用，必須逐字使用）：" + "、".join(known_tags) + "。清單中的人名只可在本張照片的已確認人物清單中出現時使用。"
-    if known_people:
+    if known_people and not medical_pilot:
         analysis_prompt += "\n本張照片已由 Synology Photos metadata 確認的人物姓名：" + "、".join(known_people) + "。人物標籤請使用上方現有清單中的完全相同名稱。"
-    if known_people:
+    if known_people and not medical_pilot:
         analysis_prompt += (
             "\n已確認的人物姓名（來自 Synology Photos metadata，並非視覺推測）："
             + "、".join(known_people)
@@ -5827,7 +5877,7 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
             "也不可在多人時推斷哪個姓名對應哪張臉；若無法安全地把姓名對應到特定人物，"
             "可在描述中自然提及已標記姓名，但不要指派個別外貌或動作。"
         )
-    if known_location:
+    if known_location and not medical_pilot:
         analysis_prompt += (
             "\n照片位置 metadata（由 Synology Photos 根據 GPS 提供，僅作地點上下文）："
             + "、".join(known_location)
@@ -5989,6 +6039,11 @@ def write_photo_analysis(photo_id: int):
 
     before_additional = before_item.get("additional") if isinstance(before_item.get("additional"), dict) else {}
     existing_description = before_additional.get("description")
+    if payload.get("strict_empty_description") is True and (
+        before_item.get("id") != photo_id or not isinstance(existing_description,str)
+        or existing_description.strip()
+    ):
+        return jsonify(ok=False,error="Description no longer blank or metadata incomplete"),409
     if not isinstance(existing_description, str):
         existing_description = ""
     raw_existing_tags = before_additional.get("tag") if isinstance(before_additional.get("tag"), list) else []

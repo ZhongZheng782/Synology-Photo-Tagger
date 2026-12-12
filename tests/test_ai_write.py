@@ -70,3 +70,49 @@ class WriteTests(unittest.TestCase):
         p=self.plan();self.assertEqual(self.approve(p).status_code,200)
         with a.tag_job_db() as db: db.execute('UPDATE ai_write_plans SET expires=0 WHERE id=?',(p['plan_id'],))
         self.assertNotEqual(self.plan()['plan_id'],p['plan_id'])
+
+    def description_job(self,description='健康檢查報告'):
+        self.live['description']=''
+        with a.tag_job_db() as db:
+            row=db.execute('SELECT payload FROM ai_candidate_snapshots WHERE id=?',(self.job,)).fetchone()
+            snap=json.loads(row[0]); snap['criteria']={'mode':'description_only'}
+            db.execute('UPDATE ai_candidate_snapshots SET payload=? WHERE id=?',(s.canonical(snap),self.job))
+            db.execute('UPDATE ai_run_items SET result=? WHERE job_id=?',(s.canonical({'_proposal':{'description':description,'tags':['new']}}),self.job))
+
+    def test_description_only_gate_and_write(self):
+        self.description_job()
+        self.assertEqual(self.call('write-preview',{'photo_ids':[1]}).status_code,409)
+        with patch.dict(os.environ,{'PHOTO_TAGGER_AI_DESCRIPTION_WRITE_ENABLED':'true'}):
+            p=self.plan(); self.assertEqual(p['rows'][0]['tags'],[])
+            self.assertIn('description_digest',p['rows'][0])
+            self.assertNotIn('健康檢查報告',json.dumps(p,ensure_ascii=False))
+            self.assertEqual(self.approve(p).status_code,200)
+            def write(i):
+                body=a.request.get_json()
+                self.assertEqual(body['tags'],[])
+                self.assertTrue(body['strict_empty_description'])
+                self.live['description']=body['description']
+                return a.jsonify(ok=True,tags_verified=True,tags_added_ids=[],description_verified=True)
+            with patch.object(a,'write_photo_analysis',side_effect=write) as m:
+                self.assertEqual(self.apply(p).status_code,200)
+                self.assertEqual(self.apply(p).status_code,409)
+                m.assert_called_once()
+            self.assertEqual(self.live['description'],'健康檢查報告')
+            self.assertEqual(self.live['tags'],[[4,'old']])
+            self.assertEqual(self.call('undo-preview',{'plan_id':p['plan_id']}).status_code,409)
+
+    def test_description_nonblank_and_unsafe_proposal(self):
+        with patch.dict(os.environ,{'PHOTO_TAGGER_AI_DESCRIPTION_WRITE_ENABLED':'true'}):
+            self.description_job('private free text')
+            self.assertEqual(self.call('write-preview',{'photo_ids':[1]}).status_code,409)
+            self.description_job()
+            self.live['description']='existing'
+            self.assertEqual(self.call('write-preview',{'photo_ids':[1]}).status_code,409)
+
+    def test_description_changed_after_approval(self):
+        self.description_job()
+        with patch.dict(os.environ,{'PHOTO_TAGGER_AI_DESCRIPTION_WRITE_ENABLED':'true'}):
+            p=self.plan();self.assertEqual(self.approve(p).status_code,200)
+            self.live['description']='new user text'
+            with patch.object(a,'write_photo_analysis') as m:
+                self.assertEqual(self.apply(p).status_code,409);m.assert_not_called()

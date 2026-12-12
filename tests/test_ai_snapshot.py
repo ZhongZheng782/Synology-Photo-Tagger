@@ -49,3 +49,19 @@ class SnapshotTests(unittest.TestCase):
         c.save_sync_batch('new','personal','empty',[],0,0,self.path,partial=True,date_range=('2026-12-11','2026-12-11'))
         result,_=self.make(dict(date_from='2026-12-11',date_to='2026-12-11'),owner='new')
         self.assertEqual(result['status'],'empty')
+
+    def test_tag_only_no_dates_blank_counts(self):
+        with c.connect_catalog(self.path) as cat:
+            cat.execute("UPDATE photo_catalog SET description='' WHERE owner_key='owner' AND photo_id=2")
+            cat.execute("UPDATE photo_catalog SET description=NULL WHERE owner_key='owner' AND photo_id=3")
+        p,_=self.make(dict(tags=['food'],mode='description_only',missing_description_only=True))
+        self.assertEqual(p['matched_count'],4)
+        self.assertEqual((p['existing_description_count'],p['missing_description_count'],p['unknown_description_count']),(2,1,1))
+        self.assertEqual([i['photo_id'] for i in p['items']],[2])
+        self.assertEqual(p['catalog_scope'],'full_catalog_snapshot')
+        self.assertFalse(p['truncated'])
+
+    def test_no_date_requires_tag_and_full_catalog(self):
+        for b in ({'mode':'description_only'},{'tags':['food'],'date_from':'2026-01-01'},{'tags':['food'],'mode':'invalid'}):
+            with self.assertRaises(ValueError): self.make(b)
+        with self.assertRaises(RuntimeError): self.make({'tags':['food']},owner='other')

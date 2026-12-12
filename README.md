@@ -669,3 +669,10 @@ HTTP 200 with run_id, scanned_count and refreshed_count after atomic UPSERT.
 HTTP 409 indicates a concurrent sync; HTTP 502 indicates refresh failure.
 It does not update the full sync checkpoint or success timestamp, nor modify NAS photos.
 Successful partial runs are recorded separately, including empty ranges. New AI jobs refresh the requested date range before snapshot creation; idempotent replays reuse the original snapshot. Partial snapshots use Synology wall-clock date bounds.
+
+
+### UC-06 API capability extension (offline pilot)
+- Existing analysis jobs now accept a tag-only search without dates against a previously complete personal catalog. A nonempty tag filter is mandatory; catalog timestamp and scope are returned. It is not a live full-library scan.
+- Optional `mode` (`tag_only`, `description_only`, `both`) and `missing_description_only` identify processing intent. Blank, populated and unknown description counts are separate. Description-only excludes unknown and nonblank text, including when already processed.
+- Description-only medical pilot reuses private MLX and Photos write/readback, accepts only a small fixed list of nonidentifying medical document descriptions, disables OCR and tags, and uses the existing independent preview/approval/write flow. A new `PHOTO_TAGGER_AI_DESCRIPTION_WRITE_ENABLED` gate is off by default. Existing descriptions and tags must be preserved. Description undo is not implemented; uncertain writes require review rather than blind retry. No generic free-form description or combined analysis is enabled in this pilot.
+- Production ACL, concurrent external Photos edits (no atomic conditional set verified), catalog coverage, live inference, write verification, Client and deployment remain unverified. Do not enable the new gate based on unit tests alone.
