@@ -17,9 +17,15 @@ from deep_analysis import SCHEMA, from_ocr_table
 TTL = 900
 MAX_JOBS = 32
 
-def local_ready():
-    return (os.environ.get("PHOTO_TAGGER_DEEP_ENABLED")=="true"
-            and os.environ.get("PHOTO_TAGGER_DEEP_LOCAL_GLM_VERIFIED")=="true"
+ENGINES = ("baidu", "glm")
+DEFAULT_ENGINE = "baidu"
+
+def local_ready(engine=None):
+    if engine is None:
+        return any(local_ready(item) for item in ENGINES)
+    return (engine in ENGINES
+            and os.environ.get("PHOTO_TAGGER_DEEP_ENABLED")=="true"
+            and os.environ.get("PHOTO_TAGGER_DEEP_LOCAL_"+engine.upper()+"_VERIFIED")=="true"
             and os.environ.get("PHOTO_TAGGER_AI_PRIVATE_MLX_VERIFIED")=="true")
 
 def register(app, *, owner_context, session_context, credential_reader, live_photo, analyze, poll, legacy_token):
@@ -90,8 +96,13 @@ def register(app, *, owner_context, session_context, credential_reader, live_pho
         if error: return error
         if request.content_length is None or request.content_length>1024: return jsonify(ok=False,error="Invalid payload"),400
         body=request.get_json(silent=True); idem=request.headers.get("Idempotency-Key","")
-        if not isinstance(body,dict) or set(body)!={"photo_id","schema"} or body["schema"]!=SCHEMA or type(body["photo_id"]) is not int or body["photo_id"]<1 or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}",idem):
+        if not isinstance(body,dict) or set(body) not in ({"photo_id","schema"},{"photo_id","schema","ocr_engine"}) or body["schema"]!=SCHEMA or type(body["photo_id"]) is not int or body["photo_id"]<1 or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}",idem):
             return jsonify(ok=False,error="Invalid request"),400
+        engine=body.get("ocr_engine",DEFAULT_ENGINE)
+        if not isinstance(engine,str) or engine not in ENGINES:
+            return jsonify(ok=False,error="Invalid OCR engine"),400
+        if not local_ready(engine):
+            return jsonify(ok=False,error="OCR engine unavailable"),503
         photo=body["photo_id"]
         try: identity,members,digest=policy(owner,photo)
         except (ValueError,TypeError,AttributeError): return jsonify(ok=False,error="Photo not authorized"),403
@@ -100,22 +111,22 @@ def register(app, *, owner_context, session_context, credential_reader, live_pho
             prune()
             for ident,j in jobs.items():
                 if j["owner"]==owner and j["idem"]==keyhash:
-                    if j["photo"]!=photo or j["policy"]!=digest: return jsonify(ok=False,error="Idempotency conflict"),409
-                    return jsonify(ok=True,job_id=ident,status=j["status"]),200
+                    if j["photo"]!=photo or j["policy"]!=digest or j["engine"]!=engine: return jsonify(ok=False,error="Idempotency conflict"),409
+                    return jsonify(ok=True,job_id=ident,status=j["status"],ocr_engine=engine),200
             if len(jobs)>=MAX_JOBS or any(j["status"] in ("starting","queued") for j in jobs.values()):
                 return jsonify(ok=False,error="Deep worker busy"),429
             ident=secrets.token_hex(16)
-            job=dict(owner=owner,photo=photo,policy=digest,idem=keyhash,status="starting",expires=time.monotonic()+TTL)
+            job=dict(owner=owner,photo=photo,policy=digest,idem=keyhash,engine=engine,status="starting",expires=time.monotonic()+TTL)
             jobs[ident]=job
         try:
             ctx=session_context()
             check_live(ctx,owner,photo,identity)
-            data=internal_response(analyze,f"/api/photos/{photo}/analyze?space=personal",ctx[1],photo,external_ai=True,deep_identity=identity)
+            data=internal_response(analyze,f"/api/photos/{photo}/analyze?space=personal",ctx[1],photo,external_ai=True,deep_identity=identity,deep_engine=engine)
             task=data.get("ocr_task")
             if not isinstance(task,str) or not re.fullmatch(r"[0-9a-f]{32}",task): raise RuntimeError()
             with lock:
                 job["task"]=task; job["status"]="queued"; job["expires"]=time.monotonic()+TTL
-            return jsonify(ok=True,job_id=ident,status="queued"),202
+            return jsonify(ok=True,job_id=ident,status="queued",ocr_engine=engine),202
         except Exception:
             with lock: job["status"]="failed"
             return jsonify(ok=False,job_id=ident,status="failed",error="Deep analysis unavailable"),502
@@ -127,10 +138,11 @@ def register(app, *, owner_context, session_context, credential_reader, live_pho
         with lock:
             prune(); job=jobs.get(ident)
             if not job or job["owner"]!=owner: return jsonify(ok=False,error="Job not found"),404
-            state=job["status"]; photo=job["photo"]; task=job.get("task")
+            state=job["status"]; photo=job["photo"]; task=job.get("task"); engine=job["engine"]
         try: identity,members,digest=policy(owner,photo)
         except (ValueError,TypeError,AttributeError): return jsonify(ok=False,error="Photo not authorized"),403
         if digest!=job["policy"]: return jsonify(ok=False,error="Policy changed"),403
+        if not local_ready(engine): return jsonify(ok=False,error="OCR engine unavailable"),503
         if state not in ("queued","complete"):
             return jsonify(ok=True,job_id=ident,status=state)
         try:
@@ -143,7 +155,7 @@ def register(app, *, owner_context, session_context, credential_reader, live_pho
             if status=="failed":
                 with lock: job["status"]="failed"; job.pop("task",None)
                 return jsonify(ok=True,job_id=ident,status="failed")
-            if status!="complete" or not isinstance(ocr,dict) or ocr.get("engine")!="glm": raise RuntimeError()
+            if status!="complete" or not isinstance(ocr,dict) or ocr.get("engine")!=engine: raise RuntimeError()
             try: result=from_ocr_table(ocr.get("text"),photo,members)
             except ValueError:
                 with lock: job["status"]="needs_review"
@@ -151,12 +163,13 @@ def register(app, *, owner_context, session_context, credential_reader, live_pho
             # Recheck policy and permission before releasing sensitive result.
             current,error=auth("deep:results")
             if error: return error
+            if not local_ready(engine): return jsonify(ok=False,error="OCR engine unavailable"),503
             if current!=owner or policy(owner,photo)[2]!=digest: return jsonify(ok=False,error="Policy changed"),403
             check_live(session_context(),owner,photo,identity)
             with lock:
                 if jobs.get(ident) is not job or job["expires"]<=time.monotonic(): return jsonify(ok=False,error="Job expired"),404
                 job["status"]="complete"
-            return jsonify(ok=True,job_id=ident,status="complete",result=result)
+            return jsonify(ok=True,job_id=ident,status="complete",ocr_engine=engine,result=result)
         except Exception:
             # Poll transport failure is retryable, no new image submission.
             return jsonify(ok=False,job_id=ident,status="queued",error="Result unavailable"),502

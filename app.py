@@ -5741,7 +5741,7 @@ def photo_analysis_job_status(task_id: str):
         })
 
 
-def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False, deep_identity: dict | None = None):
+def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False, deep_identity: dict | None = None, deep_engine: str = deep_api.DEFAULT_ENGINE):
     """Stream one NAS original to the private MLX server and return suggestions only."""
     nas = current_nas_session()
     if not nas:
@@ -5752,7 +5752,7 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False, deep_id
     space = request.args.get("space", "personal")
     cache_key = request.args.get("cache_key", "")
     unit_id = request.args.get("unit_id", str(photo_id))
-    if deep_identity is not None and (not external_ai or space!="personal" or cache_key or request.args.get("unit_id") is not None or not deep_api.local_ready()):
+    if deep_identity is not None and (not external_ai or space!="personal" or cache_key or request.args.get("unit_id") is not None or not deep_api.local_ready(deep_engine)):
         return jsonify(ok=False,error="Deep analysis unavailable"),503
     if space not in {"personal", "shared"}:
         return jsonify({"ok": False, "error": "空間類型無效。"}), 400
@@ -5916,14 +5916,14 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False, deep_id
         )
     if deep_identity is not None:
         # No personal metadata is included in the prompt. The same existing image
-        # request queues local GLM OCR when the visual classification is a document.
+        # request queues the selected verified local OCR engine when the visual classification is a document.
         analysis_prompt='判斷照片是否為掃描文件或表格，只輸出 JSON，description 使用「掃描文件」或「非文件」，tags 為空陣列。不轉錄姓名或數值。'
-        if not deep_api.local_ready(): return jsonify(ok=False,error="Deep analysis unavailable"),503
+        if not deep_api.local_ready(deep_engine): return jsonify(ok=False,error="Deep analysis unavailable"),503
     try:
         mlx_response = requests.post(
             f"{MLX_SERVER_URL}/photo-analyze",
             headers={"X-API-Key": MLX_SERVER_API_KEY, "X-App-Name": "Synology-Photo-Tagger"},
-            data={"prompt": analysis_prompt, "model": MLX_MODEL, "ocr_engine": "glm" if deep_identity is not None else ("" if external_ai else MLX_OCR_ENGINE)},
+            data={"prompt": analysis_prompt, "model": MLX_MODEL, "ocr_engine": deep_engine if deep_identity is not None else ("" if external_ai else MLX_OCR_ENGINE)},
             files={"file": (f"photo-{photo_id}.{extension}", io.BytesIO(image_bytes), mime_type)},
             timeout=(8, MLX_TIMEOUT_SECONDS),
             allow_redirects=False,
@@ -5972,7 +5972,7 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False, deep_id
 
     if deep_identity is not None:
         ocr=result.get("ocr") if isinstance(result,dict) else None
-        if not isinstance(ocr,dict) or ocr.get("status") not in ("queued","running") or ocr.get("engine")!="glm" or not isinstance(ocr.get("task_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",ocr["task_id"]):
+        if not isinstance(ocr,dict) or ocr.get("status") not in ("queued","running") or ocr.get("engine")!=deep_engine or not isinstance(ocr.get("task_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",ocr["task_id"]):
             return jsonify(ok=False,error="Expected local OCR task unavailable"),502
         return jsonify(ok=True,ocr_task=ocr["task_id"])
     if external_ai and (not isinstance(result, dict) or "ocr" not in result or result["ocr"] is not None):
