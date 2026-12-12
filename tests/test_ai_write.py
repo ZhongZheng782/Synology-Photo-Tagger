@@ -116,3 +116,29 @@ class WriteTests(unittest.TestCase):
             self.live['description']='new user text'
             with patch.object(a,'write_photo_analysis') as m:
                 self.assertEqual(self.apply(p).status_code,409);m.assert_not_called()
+
+    def test_both_mode_and_status(self):
+        self.description_job('餐點照片')
+        with a.tag_job_db() as db:
+            snap=json.loads(db.execute('SELECT payload FROM ai_candidate_snapshots WHERE id=?',(self.job,)).fetchone()[0])
+            snap['criteria']['mode']='both'
+            db.execute('UPDATE ai_candidate_snapshots SET payload=? WHERE id=?',(s.canonical(snap),self.job))
+            db.execute('UPDATE ai_run_items SET result=? WHERE job_id=?',(s.canonical({'_proposal':{'description':'餐點照片','tags':['餐點','private name']}}),self.job))
+        with patch.dict(os.environ,{'PHOTO_TAGGER_AI_DESCRIPTION_WRITE_ENABLED':'true'}):
+            p=self.plan(); self.assertEqual(p['rows'][0]['tags'],['餐點']); self.assertEqual(self.approve(p).status_code,200)
+            def write(i):
+                body=a.request.get_json(); self.live['description']=body['description']; self.live['tags'].append([9,'餐點'])
+                return a.jsonify(ok=True,tags_verified=True,tags_added_ids=[9],description_verified=True)
+            with patch.object(a,'write_photo_analysis',side_effect=write):
+                self.assertEqual(self.apply(p).status_code,200)
+            r=self.client.get('/api/v1/ai/jobs/'+self.job+'/write-status/'+p['plan_id'],base_url='https://test.example',headers={'Authorization':'Bearer '+'w'*48})
+            self.assertEqual(r.get_json()['results'],[{'photo_id':1,'status':'verified'}])
+
+    def test_changed_can_repreview_but_uncertain_cannot(self):
+        p=self.plan();self.assertEqual(self.approve(p).status_code,200);self.live['description']='changed'
+        with patch.object(a,'write_photo_analysis') as m:
+            self.assertEqual(self.apply(p).status_code,409);m.assert_not_called()
+        p=self.plan();self.assertEqual(self.approve(p).status_code,200)
+        with patch.object(a,'write_photo_analysis',side_effect=RuntimeError('synthetic timeout')):
+            self.assertEqual(self.apply(p).status_code,409)
+        self.assertEqual(self.call('write-preview',{'photo_ids':[1]}).status_code,409)

@@ -45,3 +45,24 @@ class LifecycleTests(unittest.TestCase):
         with patch.dict(os.environ,{'PHOTO_TAGGER_AI_PRIVATE_MLX_VERIFIED':'false'}): self.assertEqual(self.call('/start','POST').status_code,503)
         with patch.object(a,'MLX_SERVER_API_KEY','test'),patch.object(a,'metadata_api_session_context',return_value=(self.owner,'session',None)),patch.object(a._photo_analysis_executor,'submit') as submit:
             self.assertEqual(self.call('/start','POST').status_code,202);self.assertEqual(self.call('/start','POST').status_code,202);submit.assert_called_once()
+
+    def test_combined_analysis_worker_filters_proposals(self):
+        with a.tag_job_db() as db:
+            snap=__import__('json').loads(db.execute('SELECT payload FROM ai_candidate_snapshots WHERE id=?',(self.job,)).fetchone()[0])
+            snap['criteria']={'mode':'both','tags':['food']}
+            db.execute('UPDATE ai_candidate_snapshots SET payload=? WHERE id=?',(s.canonical(snap),self.job))
+        with a.tag_job_db() as db:
+            l.transition(db,self.owner,self.job,'start')
+        def infer(photo_id,external_ai=False):
+            self.assertTrue(external_ai)
+            self.assertEqual(a.request.args['task'],'safe_description_both')
+            return a.jsonify(ok=True,analysis={'description':'餐點照片','tags':['餐點','private name']})
+        with patch.object(a,'_perform_photo_analysis',side_effect=infer):
+            a.run_external_ai_analysis(self.owner,self.job,'session')
+        with a.tag_job_db() as db:
+            result=l.read(db,self.owner,self.job,0,2)
+            self.assertEqual(result['status'],'analyzed')
+            self.assertEqual(result['items'][0]['result']['proposed_tag_count'],1)
+            self.assertNotIn('_proposal',result['items'][0]['result'])
+            raw=__import__('json').loads(db.execute('SELECT result FROM ai_run_items WHERE job_id=? AND photo_id=1',(self.job,)).fetchone()[0])
+            self.assertEqual(raw['_proposal']['tags'],['餐點'])

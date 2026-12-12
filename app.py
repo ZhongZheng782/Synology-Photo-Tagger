@@ -4508,7 +4508,8 @@ def run_external_ai_analysis(owner,job,nas_token):
             if photo_id is None: return
             result=None
             try:
-                task='medical_description' if mode in ('description_only','both') else 'photo'
+                task=('medical_description' if set(info.get('criteria',{}).get('tags',[])) & {'健檢','醫療','血壓','血糖','心率','健康檢查','檢驗報告'} else 'safe_description') if mode in ('description_only','both') else 'photo'
+                if mode=='both': task+='_both'
                 with app.test_request_context(f'/api/photos/{photo_id}/analyze?space=personal&task={task}'):
                     session['nas_session_token']=nas_token
                     response=_perform_photo_analysis(photo_id, external_ai=True)
@@ -4522,9 +4523,10 @@ def run_external_ai_analysis(owner,job,nas_token):
                         proposal={'description':str(analysis.get('description') or '')[:1000], 'tags': [t.strip() for t in tags[:8] if isinstance(t,str) and t.strip() and len(t.strip())<=64 and not any(ord(c)<32 for c in t) and photo_tagger_version_number(t) is None] if isinstance(tags,list) else []}
                         if mode in ('description_only','both'):
                             proposal['description']=ai_description_proposal(proposal)
-                            # The initial medical pilot never retains free-form tags.
-                            proposal['tags']=[]
-                            result={'has_description':bool(proposal['description']),'proposed_tag_count':0} if proposal['description'] else None
+                            allowed=AI_SAFE_MEDICAL_DESCRIPTIONS if task.startswith('medical_description') else AI_SAFE_GENERAL_DESCRIPTIONS
+                            if proposal['description'] not in allowed: proposal['description']=''
+                            proposal['tags']=list(dict.fromkeys(t for t in proposal['tags'] if t in AI_SAFE_DESCRIPTION_TAGS)) if mode=='both' and proposal['description'] else []
+                            result={'has_description':bool(proposal['description']),'proposed_tag_count':len(proposal['tags'])} if proposal['description'] else None
                         if result: result['_proposal']=proposal
             except Exception:
                 pass
@@ -4580,10 +4582,6 @@ def control_external_ai_job(job,action):
     with tag_job_db() as db:
         if not ai_lifecycle.read(db,owner,job): return jsonify(ok=False,error='Job not found'),404
     if action!='pause':
-        with tag_job_db() as db:
-            job_info=ai_lifecycle.read(db,owner,job)
-        if job_info and job_info.get('criteria',{}).get('mode')=='both':
-            return jsonify(ok=False,error='Combined analysis not enabled for description pilot'),409
         # Private MLX must explicitly be configured with OCR disabled; fail closed.
         if not MLX_SERVER_API_KEY or os.environ.get('PHOTO_TAGGER_AI_PRIVATE_MLX_VERIFIED','').lower()!='true': return jsonify(ok=False,error='Private MLX not verified'),503
         ctx=metadata_api_session_context()
@@ -4626,11 +4624,18 @@ AI_SAFE_MEDICAL_DESCRIPTIONS={'健康檢查報告','健康檢查結果及檢驗�
     '血壓及心率量測紀錄','超音波檢查影像紀錄','尿液常規檢驗報告','醫療文件'}
 
 
+AI_SAFE_GENERAL_DESCRIPTIONS={'風景照片','建築外觀','室內空間','街景照片','餐點照片','飲品照片',
+    '商品照片','商品包裝','家用設備','植物照片','動物照片','交通工具','文件照片'}
+AI_SAFE_DESCRIPTION_TAGS={'風景','建築','室內','街景','餐點','飲品','商品','家電','植物','動物','交通','文件',
+    '健檢','血壓','心率','醫療'}
+AI_SAFE_DESCRIPTIONS=AI_SAFE_MEDICAL_DESCRIPTIONS | AI_SAFE_GENERAL_DESCRIPTIONS
+
+
 def ai_description_proposal(proposal):
     # Initial privacy-safe pilot: only generic, non-identifying document categories.
     # Free-form model descriptions must not be exposed or auto-written before review.
     value=proposal.get('description')
-    return value.strip() if isinstance(value,str) and value.strip() in AI_SAFE_MEDICAL_DESCRIPTIONS else ''
+    return value.strip() if isinstance(value,str) and value.strip() in AI_SAFE_DESCRIPTIONS else ''
 
 
 def ai_live_photo(nas,photo_id):
@@ -4670,6 +4675,7 @@ def external_ai_write_preview(job):
                     if tag.casefold() not in existing and tag.casefold() not in {t.casefold() for t in clean}: clean.append(tag)
                 mode=snapshot.get('criteria',{}).get('mode','tag_only')
                 if mode=='description_only': clean=[]
+                if mode=='both': clean=[t for t in clean if t in AI_SAFE_DESCRIPTION_TAGS]
                 desc=ai_description_proposal(proposal) if mode in ('description_only','both') and not live['description'].strip() else ''
                 if mode in ('description_only','both') and not ai_description_write_enabled():
                     raise RuntimeError('Description writes disabled')
@@ -4718,7 +4724,7 @@ def external_ai_apply(job):
             i=row['photo_id']; status='changed'; verified={}
             try:
                 current_owner=metadata_api_owner_context()
-                if os.environ.get('PHOTO_TAGGER_AI_WRITE_ENABLED','').lower()!='true' or 'ai:write' not in os.environ.get('PHOTO_TAGGER_AI_WRITE_SCOPES','').split(',') or not current_owner or current_owner[0]!=owner: raise RuntimeError('Write revoked')
+                if os.environ.get('PHOTO_TAGGER_AI_WRITE_ENABLED','').lower()!='true' or os.environ.get('PHOTO_TAGGER_AI_APPROVE_ENABLED','').lower()!='true' or 'ai:approve' not in os.environ.get('PHOTO_TAGGER_AI_APPROVE_SCOPES','').split(',') or 'ai:write' not in os.environ.get('PHOTO_TAGGER_AI_WRITE_SCOPES','').split(',') or not current_owner or current_owner[0]!=owner: raise RuntimeError('Write revoked')
                 before=ai_live_photo(ctx[2],i)
                 desc=''
                 if row.get('description_digest'):
@@ -4744,6 +4750,17 @@ def external_ai_apply(job):
         with tag_job_db() as db: db.execute('UPDATE ai_write_plans SET status=?,updated_at=? WHERE id=?',(final,time.time(),ident))
         return jsonify(ok=final=='completed',status=final,results=results),200 if final=='completed' else 409
     finally: _ai_external_write_lock.release()
+
+
+@app.get('/api/v1/ai/jobs/<job>/write-status/<ident>')
+def external_ai_write_status(job,ident):
+    owner,error=authenticate_ai_write()
+    if error: return error
+    with tag_job_db() as db:
+        plan=db.execute('SELECT status FROM ai_write_plans WHERE id=? AND job_id=? AND owner_key=?',(ident,job,owner)).fetchone()
+        if not plan: return jsonify(ok=False,error='Plan not found'),404
+        rows=[dict(photo_id=r[0],status=r[1]) for r in db.execute('SELECT photo_id,status FROM ai_write_items WHERE plan_id=? ORDER BY photo_id',(ident,))]
+    return jsonify(ok=True,status=plan[0],results=rows)
 
 
 @app.post('/api/v1/ai/jobs/<job>/undo-preview')
@@ -5859,11 +5876,13 @@ def _perform_photo_analysis(photo_id: int, *, external_ai: bool = False):
     analysis_task = request.args.get("task")
     analysis_prompt = (SHOPPING_JOB_PROMPT if analysis_task == "shopping" else
                        TRAVEL_STAY_PROMPT if analysis_task == "travel_stay" else PHOTO_ANALYSIS_PROMPT)
-    medical_pilot=external_ai and analysis_task=="medical_description"
+    medical_pilot=external_ai and analysis_task in ("medical_description","medical_description_both","safe_description","safe_description_both")
     if medical_pilot:
+        vocabulary=AI_SAFE_MEDICAL_DESCRIPTIONS if analysis_task.startswith('medical_description') else AI_SAFE_GENERAL_DESCRIPTIONS
+        tags_instruction=('tags 只能選擇與畫面相符的下列詞彙：'+'、'.join(sorted(AI_SAFE_DESCRIPTION_TAGS))) if analysis_task.endswith('_both') else 'tags 必須為空陣列'
         analysis_prompt = ('只依照片可見內容分類，不辨識人物、姓名、數值、診斷或其他個資。'
-                           'description 必須逐字選擇下列一項：'+'、'.join(sorted(AI_SAFE_MEDICAL_DESCRIPTIONS))+
-                           '。如果無法判斷或不屬於上述類型，description 留空。只回傳 JSON 物件，欄位 description 與 tags，tags 必須為空陣列。')
+                           'description 必須逐字選擇下列一項：'+'、'.join(sorted(vocabulary))+
+                           '。如果無法判斷或不屬於上述類型，description 留空。只回傳 JSON 物件，欄位 description 與 tags。'+tags_instruction+'。')
     if known_tags and not medical_pilot:
         analysis_prompt += "\n目前登入者在此 Synology Photos 空間的既有標籤（只能在符合照片內容時重用，必須逐字使用）：" + "、".join(known_tags) + "。清單中的人名只可在本張照片的已確認人物清單中出現時使用。"
     if known_people and not medical_pilot:

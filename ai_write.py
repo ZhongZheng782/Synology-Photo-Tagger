@@ -19,7 +19,11 @@ def preview(db, owner, job, rows, snapshot_digest):
     if not run: raise LookupError('job not found')
     if run[0]!='analyzed': raise RuntimeError('analysis not complete')
     db.execute("UPDATE ai_write_plans SET status='expired' WHERE job_id=? AND status IN ('preview','approved') AND expires<?",(job,time.time()))
-    if db.execute("SELECT 1 FROM ai_write_plans WHERE job_id=? AND status IN ('approved','writing','completed','needs_review','undoing','undone')",(job,)).fetchone(): raise RuntimeError('existing write operation')
+    if db.execute("SELECT 1 FROM ai_write_plans WHERE job_id=? AND owner_key=? AND status IN ('approved','writing','undoing')",(job,owner)).fetchone(): raise RuntimeError('existing write operation')
+    if db.execute("SELECT 1 FROM ai_write_items i JOIN ai_write_plans p ON p.id=i.plan_id WHERE p.job_id=? AND p.owner_key=? AND i.status IN ('pending','writing','uncertain','undoing')",(job,owner)).fetchone(): raise RuntimeError('unresolved write operation')
+    ids={r['photo_id'] for r in rows}
+    terminal={r[0] for r in db.execute("SELECT i.photo_id FROM ai_write_items i JOIN ai_write_plans p ON p.id=i.plan_id WHERE p.job_id=? AND p.owner_key=? AND i.status IN ('verified','undone')",(job,owner))}
+    if ids & terminal: raise RuntimeError('photo already processed in this job')
     db.execute("UPDATE ai_write_plans SET status='superseded' WHERE job_id=? AND status='preview'",(job,))
     plan=dict(job_id=job,snapshot_digest=snapshot_digest,rows=rows)
     ident=secrets.token_hex(16); digest=ai_snapshot.digest(plan); now=time.time()
