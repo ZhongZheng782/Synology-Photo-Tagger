@@ -43,9 +43,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY .vendor/synology-dsm-sdk /tmp/synology-dsm-sdk
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir /tmp/synology-dsm-sdk \
+    && rm -rf /tmp/synology-dsm-sdk
 
-COPY app.py photo_catalog.py ai_snapshot.py ai_lifecycle.py ai_write.py deep_analysis.py deep_api.py ./
+COPY app.py dsm_sdk_bridge.py photo_catalog.py ai_snapshot.py ai_lifecycle.py ai_write.py deep_analysis.py deep_api.py ./
 COPY scripts ./scripts
 COPY templates ./templates
 COPY static ./static

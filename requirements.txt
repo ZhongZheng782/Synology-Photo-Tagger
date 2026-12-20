@@ -1,8 +1,8 @@
 Flask==3.1.3
 gunicorn==23.0.0
-requests==2.32.5
-synology-api==0.9.4
-cryptography==50.0.0
+requests>=2.32.3,<3
+urllib3>=2.2.3,<3
+cryptography>=44,<51
 jaraco-context==6.1.0
 setuptools==84.2.1
 wheel==0.46.3

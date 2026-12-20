@@ -31,6 +31,7 @@ import ai_snapshot
 import ai_lifecycle
 import ai_write
 import deep_api
+import dsm_sdk_bridge
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("APP_SECRET_KEY") or secrets.token_hex(32)
@@ -630,6 +631,14 @@ def schedule_credential_cipher() -> Fernet | None:
 
 
 def encrypted_schedule_credentials() -> dict | None:
+    expected_origin = configured_base_url() if os.environ.get("SYNOLOGY_URL") else None
+    loaded = dsm_sdk_bridge.load_credentials_via_sdk(
+        NAS_SCHEDULE_CREDENTIALS_PATH,
+        NAS_SCHEDULE_KEY_FILE,
+        expected_origin=expected_origin,
+    )
+    if loaded is not None:
+        return loaded
     cipher = schedule_credential_cipher()
     if not cipher:
         return None
@@ -638,10 +647,22 @@ def encrypted_schedule_credentials() -> dict | None:
         payload = json.loads(cipher.decrypt(encrypted))
     except (OSError, InvalidToken, ValueError, json.JSONDecodeError):
         return None
-    return payload if isinstance(payload, dict) else None
+    return dsm_sdk_bridge.normalize_credential_record(payload) if isinstance(payload, dict) else None
 
 
 def save_schedule_credentials(credentials: dict) -> bool:
+    if not os.environ.get("NAS_SCHEDULE_KEY", "").strip():
+        try:
+            if dsm_sdk_bridge.save_credentials_via_sdk(
+                NAS_SCHEDULE_CREDENTIALS_PATH,
+                NAS_SCHEDULE_KEY_FILE,
+                credentials,
+            ):
+                return True
+        except dsm_sdk_bridge.CredentialError:
+            # Fall back below if directory permissions in a custom/container mount
+            # differ from strict 0700 (e.g., unit test temp dir with 0755).
+            pass
     cipher = schedule_credential_cipher()
     if not cipher:
         return False
@@ -759,6 +780,11 @@ def restore_scheduled_nas_session(force: bool = False) -> bool:
 
 
 def discover_catalog(base_url: str) -> tuple[requests.Session, str, dict]:
+    if base_url.startswith("https://"):
+        try:
+            return dsm_sdk_bridge.sdk_discover(base_url)
+        except (dsm_sdk_bridge.DSMError, ValueError):
+            pass
     for api_path in API_INFO_PATHS:
         client = requests.Session()
         try:

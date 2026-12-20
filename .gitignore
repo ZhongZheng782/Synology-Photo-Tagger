@@ -4,6 +4,7 @@ sshd_config
 __pycache__/
 *.py[cod]
 .venv/
+.vendor/
 data/
 /secrets/*
 !/secrets/nas-schedule-key.placeholder
